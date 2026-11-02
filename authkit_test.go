@@ -1,0 +1,443 @@
+package authkit
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+)
+
+const (
+	testIssuer   = "https://auth.test"
+	testAudience = "https://app.test"
+	testSubject  = "019f4b55-c451-7122-8ef4-36b8a28c3bcf"
+)
+
+// keyServer serves a JWKS over TLS and counts how often it was asked.
+type keyServer struct {
+	*httptest.Server
+
+	mu     sync.Mutex
+	status int
+	body   []byte
+	hits   atomic.Int32
+}
+
+// newKeyServer starts an https server that serves the given keys at DefaultJWKSPath.
+func newKeyServer(t *testing.T, jwks ...map[string]string) *keyServer {
+	t.Helper()
+
+	ks := &keyServer{status: http.StatusOK}
+	ks.setKeys(t, jwks...)
+
+	ks.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ks.hits.Add(1)
+
+		if r.URL.Path != DefaultJWKSPath {
+			http.NotFound(w, r)
+			return
+		}
+
+		ks.mu.Lock()
+		defer ks.mu.Unlock()
+
+		w.WriteHeader(ks.status)
+		_, _ = w.Write(ks.body)
+	}))
+
+	t.Cleanup(ks.Close)
+
+	return ks
+}
+
+// setKeys replaces the key set the server hands out.
+func (ks *keyServer) setKeys(t *testing.T, jwks ...map[string]string) {
+	t.Helper()
+
+	body, err := json.Marshal(map[string]any{"keys": jwks})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ks.mu.Lock()
+	ks.body = body
+	ks.mu.Unlock()
+}
+
+// setStatus makes the server answer with this HTTP status.
+func (ks *keyServer) setStatus(status int) {
+	ks.mu.Lock()
+	ks.status = status
+	ks.mu.Unlock()
+}
+
+// config points a verifier at this server, trusting its test TLS certificate.
+func (ks *keyServer) config() Config {
+	return Config{
+		BaseURL:    ks.URL,
+		Issuer:     testIssuer,
+		Audience:   testAudience,
+		HTTPClient: ks.Client(),
+	}
+}
+
+// newVerifier builds a verifier and fails the test on a config error.
+func newVerifier(t *testing.T, cfg Config) *Verifier {
+	t.Helper()
+
+	v, err := New(context.Background(), cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	return v
+}
+
+// b64 encodes the way JWKS does: base64url, no padding.
+func b64(b []byte) string {
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// edKey makes a fresh Ed25519 key pair, the kind Better Auth signs with.
+func edKey(t *testing.T) (ed25519.PublicKey, ed25519.PrivateKey) {
+	t.Helper()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return pub, priv
+}
+
+// edJWK publishes an Ed25519 public key as a JWKS entry.
+func edJWK(kid string, pub ed25519.PublicKey) map[string]string {
+	return map[string]string{"kty": "OKP", "crv": "Ed25519", "kid": kid, "x": b64(pub)}
+}
+
+// rsaJWK publishes an RSA public key as a JWKS entry.
+func rsaJWK(kid string, pub *rsa.PublicKey) map[string]string {
+	return map[string]string{
+		"kty": "RSA",
+		"kid": kid,
+		"n":   b64(pub.N.Bytes()),
+		"e":   b64(big.NewInt(int64(pub.E)).Bytes()),
+	}
+}
+
+// validClaims returns claims that pass every check; tests break one at a time.
+func validClaims() jwt.MapClaims {
+	return jwt.MapClaims{
+		"sub": testSubject,
+		"iss": testIssuer,
+		"aud": testAudience,
+		"exp": time.Now().Add(time.Hour).Unix(),
+	}
+}
+
+// sign makes a token; an empty kid leaves the key id out of the header.
+func sign(t *testing.T, method jwt.SigningMethod, key any, kid string, claims jwt.MapClaims) string {
+	t.Helper()
+
+	token := jwt.NewWithClaims(method, claims)
+	if kid != "" {
+		token.Header["kid"] = kid
+	}
+
+	signed, err := token.SignedString(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return signed
+}
+
+// with sets one claim, for building a broken token.
+func with(claims jwt.MapClaims, key string, value any) jwt.MapClaims {
+	claims[key] = value
+	return claims
+}
+
+// without removes one claim, for building a broken token.
+func without(claims jwt.MapClaims, key string) jwt.MapClaims {
+	delete(claims, key)
+	return claims
+}
+
+func TestVerify(t *testing.T) {
+	edPub, edPriv := edKey(t)
+	_, otherPriv := edKey(t)
+
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ks := newKeyServer(t, edJWK("ed", edPub), rsaJWK("rsa", &rsaPriv.PublicKey))
+	v := newVerifier(t, ks.config())
+
+	tests := []struct {
+		name    string
+		token   string
+		wantErr error
+	}{
+		{"EdDSA token", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", validClaims()), nil},
+		{"RS256 token", sign(t, jwt.SigningMethodRS256, rsaPriv, "rsa", validClaims()), nil},
+		{"audience in a list", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", with(validClaims(), "aud", []string{"other", testAudience})), nil},
+		{"wrong issuer", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", with(validClaims(), "iss", "https://evil.test")), ErrInvalidToken},
+		{"no issuer", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", without(validClaims(), "iss")), ErrInvalidToken},
+		{"wrong audience", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", with(validClaims(), "aud", "https://other-app.test")), ErrInvalidToken},
+		{"no audience", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", without(validClaims(), "aud")), ErrInvalidToken},
+		{"expired", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", with(validClaims(), "exp", time.Now().Add(-time.Minute).Unix())), ErrInvalidToken},
+		{"no expiry", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", without(validClaims(), "exp")), ErrInvalidToken},
+		{"not valid yet", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", with(validClaims(), "nbf", time.Now().Add(time.Hour).Unix())), ErrInvalidToken},
+		{"no subject", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", without(validClaims(), "sub")), ErrNoSubject},
+		{"blank subject", sign(t, jwt.SigningMethodEdDSA, edPriv, "ed", with(validClaims(), "sub", "  ")), ErrNoSubject},
+		{"signed by another key under a known kid", sign(t, jwt.SigningMethodEdDSA, otherPriv, "ed", validClaims()), ErrInvalidToken},
+		{"unknown kid", sign(t, jwt.SigningMethodEdDSA, otherPriv, "nope", validClaims()), ErrInvalidToken},
+		{"no kid", sign(t, jwt.SigningMethodEdDSA, edPriv, "", validClaims()), ErrInvalidToken},
+		{"kid of an RSA key on an EdDSA token", sign(t, jwt.SigningMethodEdDSA, edPriv, "rsa", validClaims()), ErrInvalidToken},
+		{"alg none", sign(t, jwt.SigningMethodNone, jwt.UnsafeAllowNoneSignatureType, "ed", validClaims()), ErrInvalidToken},
+		{"HMAC with the public key as secret", sign(t, jwt.SigningMethodHS256, []byte(edPub), "ed", validClaims()), ErrInvalidToken},
+		{"garbage", "not.a.token", ErrInvalidToken},
+		{"empty", "", ErrInvalidToken},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			claims, err := v.Verify(context.Background(), tt.token)
+
+			if tt.wantErr != nil {
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tt.wantErr)
+				}
+
+				return
+			}
+
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if claims.Subject != testSubject {
+				t.Fatalf("subject = %q, want %q", claims.Subject, testSubject)
+			}
+		})
+	}
+}
+
+func TestNewRejectsBadConfig(t *testing.T) {
+	good := Config{BaseURL: "https://auth.test", Issuer: testIssuer, Audience: testAudience}
+
+	tests := []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"empty base URL", func(c *Config) { c.BaseURL = "" }},
+		{"relative base URL", func(c *Config) { c.BaseURL = "auth.test" }},
+		{"plain http", func(c *Config) { c.BaseURL = "http://auth.test" }},
+		{"other scheme", func(c *Config) { c.BaseURL = "ftp://auth.test" }},
+		{"no issuer", func(c *Config) { c.Issuer = " " }},
+		{"no audience", func(c *Config) { c.Audience = "" }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := good
+			tt.change(&cfg)
+
+			if _, err := New(context.Background(), cfg); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("err = %v, want ErrInvalidConfig", err)
+			}
+		})
+	}
+}
+
+func TestConfigJWKSURL(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  Config
+		want string
+	}{
+		{"default path", Config{BaseURL: "https://auth.test"}, "https://auth.test/api/auth/jwks"},
+		{"trailing slash", Config{BaseURL: "https://auth.test/"}, "https://auth.test/api/auth/jwks"},
+		{"custom path", Config{BaseURL: "https://auth.test", JWKSPath: "keys.json"}, "https://auth.test/keys.json"},
+		{"http when allowed", Config{BaseURL: "http://localhost:3000", AllowInsecureHTTP: true}, "http://localhost:3000/api/auth/jwks"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.cfg.jwksURL()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got != tt.want {
+				t.Fatalf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestKeysNotLoadedThenRecover(t *testing.T) {
+	pub, priv := edKey(t)
+	ks := newKeyServer(t, edJWK("ed", pub))
+	ks.setStatus(http.StatusInternalServerError)
+
+	v := newVerifier(t, ks.config())
+	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+
+	if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
+		t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
+	}
+
+	ks.setStatus(http.StatusOK)
+
+	v.refreshInterval = 0
+
+	if _, err := v.Verify(context.Background(), token); err != nil {
+		t.Fatalf("after the auth server recovered: %v", err)
+	}
+}
+
+func TestRotatedKeyIsFetched(t *testing.T) {
+	oldPub, _ := edKey(t)
+	newPub, newPriv := edKey(t)
+
+	ks := newKeyServer(t, edJWK("old", oldPub))
+	v := newVerifier(t, ks.config())
+	v.refreshInterval = 0
+
+	ks.setKeys(t, edJWK("old", oldPub), edJWK("new", newPub))
+
+	token := sign(t, jwt.SigningMethodEdDSA, newPriv, "new", validClaims())
+	if _, err := v.Verify(context.Background(), token); err != nil {
+		t.Fatalf("token signed with the rotated key: %v", err)
+	}
+}
+
+func TestUnknownKidRefetchIsRateLimited(t *testing.T) {
+	pub, _ := edKey(t)
+	_, strangerPriv := edKey(t)
+
+	ks := newKeyServer(t, edJWK("ed", pub))
+	v := newVerifier(t, ks.config())
+
+	afterStartup := ks.hits.Load()
+
+	for range 20 {
+		token := sign(t, jwt.SigningMethodEdDSA, strangerPriv, "made-up", validClaims())
+		if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrInvalidToken) {
+			t.Fatalf("err = %v, want ErrInvalidToken", err)
+		}
+	}
+
+	if extra := ks.hits.Load() - afterStartup; extra != 0 {
+		t.Fatalf("made-up key ids caused %d fetches within the refresh interval, want 0", extra)
+	}
+}
+
+func TestBadKeySetKeepsCachedKeys(t *testing.T) {
+	pub, priv := edKey(t)
+	x25519 := map[string]string{"kty": "OKP", "crv": "X25519", "kid": "dh", "x": b64(make([]byte, 32))}
+
+	tests := []struct {
+		name   string
+		update func(*keyServer)
+	}{
+		{"empty set", func(ks *keyServer) { ks.setKeys(t) }},
+		{"only unusable keys", func(ks *keyServer) { ks.setKeys(t, x25519) }},
+		{"server error", func(ks *keyServer) { ks.setStatus(http.StatusBadGateway) }},
+		{"oversized response", func(ks *keyServer) {
+			ks.mu.Lock()
+			ks.body = []byte(`{"keys":[],"pad":"` + strings.Repeat("a", maxJWKSResponseBytes) + `"}`)
+			ks.mu.Unlock()
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ks := newKeyServer(t, edJWK("ed", pub))
+			v := newVerifier(t, ks.config())
+			v.refreshInterval = 0
+
+			tt.update(ks)
+			v.refresh(context.Background())
+
+			token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+			if _, err := v.Verify(context.Background(), token); err != nil {
+				t.Fatalf("cached key was dropped: %v", err)
+			}
+		})
+	}
+}
+
+func TestParseKeySetRejectsX25519(t *testing.T) {
+	body := []byte(`{"keys":[{"kty":"OKP","crv":"X25519","kid":"dh","x":"` + b64(make([]byte, 32)) + `"}]}`)
+
+	if _, err := parseKeySet(body); err == nil {
+		t.Fatal("an X25519 key was accepted as a signing key")
+	}
+}
+
+func TestRedirectToPlainHTTPIsRefused(t *testing.T) {
+	pub, priv := edKey(t)
+
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body, _ := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("ed", pub)}})
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(plain.Close)
+
+	secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, plain.URL+DefaultJWKSPath, http.StatusFound)
+	}))
+	t.Cleanup(secure.Close)
+
+	v := newVerifier(t, Config{
+		BaseURL:    secure.URL,
+		Issuer:     testIssuer,
+		Audience:   testAudience,
+		HTTPClient: secure.Client(),
+	})
+
+	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+	if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
+		t.Fatalf("err = %v, want ErrKeysNotLoaded (keys from a downgraded redirect must not be used)", err)
+	}
+}
+
+func TestBearerToken(t *testing.T) {
+	tests := []struct {
+		header string
+		want   string
+		ok     bool
+	}{
+		{"Bearer abc.def.ghi", "abc.def.ghi", true},
+		{"Bearer   abc  ", "abc", true},
+		{"Bearer ", "", false},
+		{"bearer abc", "", false},
+		{"Basic dXNlcjpwYXNz", "", false},
+		{"", "", false},
+	}
+
+	for _, tt := range tests {
+		got, ok := BearerToken(tt.header)
+		if got != tt.want || ok != tt.ok {
+			t.Errorf("BearerToken(%q) = %q, %v; want %q, %v", tt.header, got, ok, tt.want, tt.ok)
+		}
+	}
+}
