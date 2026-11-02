@@ -1,0 +1,11 @@
+version: "2"
+linters:
+  enable:
+    - staticcheck
+    - errcheck
+    - revive
+    - wsl_v5
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
