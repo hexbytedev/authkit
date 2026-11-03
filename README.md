@@ -51,6 +51,10 @@ Without Gin: `authkit.BearerToken(header)`, then `v.Verify(ctx, token)`.
 | `aud` | does not contain `Config.Audience` |
 | `sub` | missing or blank |
 
+A verified token also gives `Claims.Email` and `Claims.EmailVerified` when the auth server puts them in
+the payload (the standard `email` / `email_verified` claims, or Better Auth's `user.email` /
+`user.emailVerified`). Only trust `Email` when `EmailVerified` is true.
+
 ## Errors
 
 | Error | Meaning | Answer with |
