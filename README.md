@@ -11,14 +11,9 @@ user may do, stays in your service.
 
 ## Install
 
-The module is private, so tell Go not to use the public proxy for it:
-
 ```bash
-go env -w GOPRIVATE=github.com/hexbytedev/*
 go get github.com/hexbytedev/authkit
 ```
-
-CI and Docker builds need a GitHub token with read access to fetch it.
 
 Requires Go 1.27 or newer.
 
