@@ -91,6 +91,14 @@ type Config struct {
 type Claims struct {
 	// Subject is the auth server's user id ("sub").
 	Subject string
+
+	// Email is the caller's email address, or "" when the token carries none.
+	// Tokens only carry it if the auth server puts it in the payload.
+	Email string
+
+	// EmailVerified is true only when the token says the address was verified.
+	// Never treat Email as proof of ownership without it.
+	EmailVerified bool
 }
 
 // Verifier checks tokens against the auth server's cached public keys.
@@ -252,7 +260,33 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 		return Claims{}, ErrNoSubject
 	}
 
-	return Claims{Subject: sub}, nil
+	claims := Claims{Subject: sub}
+
+	if mapClaims, ok := parsed.Claims.(jwt.MapClaims); ok {
+		claims.Email, claims.EmailVerified = emailFrom(mapClaims)
+	}
+
+	return claims, nil
+}
+
+// emailFrom reads the email and its verified flag. It accepts the standard OIDC
+// claims ("email", "email_verified") and Better Auth's JWT payload, which nests
+// them in a "user" object ("email", "emailVerified"). Top level wins.
+func emailFrom(c jwt.MapClaims) (email string, verified bool) {
+	if email, _ = c["email"].(string); email != "" {
+		verified, _ = c["email_verified"].(bool)
+		return strings.TrimSpace(email), verified
+	}
+
+	user, ok := c["user"].(map[string]any)
+	if !ok {
+		return "", false
+	}
+
+	email, _ = user["email"].(string)
+	verified, _ = user["emailVerified"].(bool)
+
+	return strings.TrimSpace(email), verified && email != ""
 }
 
 // key finds the public key for kid, refetching the key set once if it is unknown.
