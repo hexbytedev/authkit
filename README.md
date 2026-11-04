@@ -21,9 +21,9 @@ Requires Go 1.27 or newer.
 
 ```go
 v, err := authkit.New(ctx, authkit.Config{
-	BaseURL:  "https://authtest.hexbyte.dev", // the auth server
-	Issuer:   "https://authtest.hexbyte.dev", // its BETTER_AUTH_SERVER_URL
-	Audience: "https://app.hexbyte.dev",      // its CLIENT_URL
+	BaseURL:  "https://auth.example.com", // the auth server
+	Issuer:   "https://auth.example.com", // its BETTER_AUTH_SERVER_URL
+	Audience: "https://app.example.com",  // its CLIENT_URL
 })
 if err != nil {
 	return err // bad config; a failed key fetch is not an error here
@@ -81,5 +81,5 @@ are rejected.
 
 ```bash
 go test -race ./...
-golangci-lint run ./...   # needs a golangci-lint built with Go >= 1.27.3
+golangci-lint run ./...   # needs golangci-lint v2.15.0 or newer
 ```
