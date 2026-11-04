@@ -62,7 +62,7 @@ the payload (the standard `email` / `email_verified` claims, or Better Auth's `u
 | `ErrInvalidToken` (wraps the reason) | the token failed a check | 401 |
 | `ErrNoSubject` | valid token that names nobody | 401 |
 | `ErrKeysNotLoaded` | the key set could not be fetched yet | 503 |
-| `ErrInvalidConfig` | from `New` only | fix the config |
+| `ErrInvalidConfig` | from `New` only (also an unusable `JWKSFile`) | fix the config |
 
 `ginauth.Require` already answers this way.
 
@@ -76,6 +76,36 @@ at startup is retried on demand. A failed or empty fetch keeps the cached keys.
 Keys are only fetched over https (`AllowInsecureHTTP` exists for local
 development), redirects from https to http are refused, and responses over 1 MiB
 are rejected.
+
+### From a file
+
+Set `JWKSFile` instead of `BaseURL` to load the key set from disk and make no
+network call at all, for example when the auth server's key endpoint is not
+reachable from your service:
+
+```bash
+curl -s https://auth.example.com/api/auth/jwks -o /etc/myapp/jwks.json
+```
+
+```go
+v, err := authkit.New(ctx, authkit.Config{
+	JWKSFile: "/etc/myapp/jwks.json",
+	Issuer:   "https://auth.example.com",
+	Audience: "https://app.example.com",
+})
+```
+
+- Set `JWKSFile` or `BaseURL`, not both.
+- The file is the same JSON the server serves (`{"keys": [...]}`), so the key
+  ids are kept. A PEM file is not supported: it has no key id.
+- A file that is missing, unreadable, over 1 MiB or without a usable key makes
+  `New` return `ErrInvalidConfig`. Unlike a server, it will not fix itself.
+- To rotate keys, replace the file. It is read again when a token names an
+  unknown key id (at most every 5 seconds), so no restart is needed. A bad
+  replacement keeps the keys already loaded.
+- Whoever can write the file decides which tokens you trust: protect it like
+  configuration.
+- A key the auth server removes stays trusted until you replace the file.
 
 ## Develop
 
