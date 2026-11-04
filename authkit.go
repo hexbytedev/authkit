@@ -1,9 +1,12 @@
 // Package authkit verifies access tokens issued by a Better Auth server, or any
 // issuer that publishes its public keys as a JWKS, and returns who they name.
 //
-// Verification is local: the key set is fetched once and cached, so no network
-// call is made per request. It is fetched again only when a token names a key id
+// Verification is local: the key set is loaded once and cached, so no network
+// call is made per request. It is loaded again only when a token names a key id
 // the cache does not hold, at most once per refresh interval.
+//
+// The key set comes from the auth server over https (Config.BaseURL) or from a
+// JWKS file on disk (Config.JWKSFile), whichever suits where the service runs.
 package authkit
 
 import (
@@ -15,6 +18,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +37,10 @@ const (
 	// Bounds how often a token naming an unknown key id can make us refetch, so
 	// tokens with made-up key ids cannot turn into a flood against the auth server.
 	defaultRefreshInterval = time.Minute
+
+	// Reading a local file is cheap and cannot flood anyone, so a rotated file is
+	// picked up sooner than a rotated remote key set.
+	defaultFileRefreshInterval = 5 * time.Second
 
 	defaultHTTPTimeout = 10 * time.Second
 )
@@ -64,11 +72,22 @@ var (
 
 // Config describes the auth server to trust.
 type Config struct {
-	// BaseURL is the auth server's root, e.g. https://auth.example.com.
+	// BaseURL is the auth server's root, e.g. https://auth.example.com. Set it
+	// or JWKSFile, not both.
 	BaseURL string
 
 	// JWKSPath is appended to BaseURL. Defaults to DefaultJWKSPath.
 	JWKSPath string
+
+	// JWKSFile is the path of a JWKS JSON file on disk: the same JSON the auth
+	// server serves at JWKSPath. When set, no network call is ever made, and
+	// BaseURL, JWKSPath, AllowInsecureHTTP and HTTPClient are not used.
+	//
+	// The file must be readable when New runs, or New fails. To rotate keys,
+	// replace the file: it is read again when a token names an unknown key id.
+	// Protect it like configuration: whoever can write it decides which tokens
+	// are trusted.
+	JWKSFile string
 
 	// Issuer must equal the token's "iss" claim exactly. Better Auth sets it to
 	// its BETTER_AUTH_SERVER_URL.
@@ -104,6 +123,7 @@ type Claims struct {
 // Verifier checks tokens against the auth server's cached public keys.
 type Verifier struct {
 	jwksURL         string
+	jwksFile        string
 	issuer          string
 	audience        string
 	client          *http.Client
@@ -118,15 +138,30 @@ type Verifier struct {
 	lastAttempt time.Time
 }
 
-// New validates cfg and fetches the key set once.
+// New validates cfg and loads the key set once.
 //
-// A failed first fetch does not stop the service from starting: it is logged,
-// tokens are refused with ErrKeysNotLoaded, and the fetch is retried on demand.
+// With BaseURL, a failed first fetch does not stop the service from starting:
+// it is logged, tokens are refused with ErrKeysNotLoaded, and the fetch is
+// retried on demand. With JWKSFile, a file that cannot be read or holds no usable
+// key is a configuration mistake, so New returns ErrInvalidConfig.
 func New(ctx context.Context, cfg Config) (*Verifier, error) {
-	// Work out where the keys live; this also refuses plain http.
-	jwksURL, err := cfg.jwksURL()
-	if err != nil {
-		return nil, err
+	// Keys come from a file or from the auth server, never both: nobody should
+	// have to guess which one wins.
+	file := strings.TrimSpace(cfg.JWKSFile)
+	if file != "" && strings.TrimSpace(cfg.BaseURL) != "" {
+		return nil, fmt.Errorf("%w: set BaseURL or JWKSFile, not both", ErrInvalidConfig)
+	}
+
+	// Work out where the keys live; for the network this also refuses plain http.
+	var jwksURL string
+
+	if file == "" {
+		var err error
+
+		jwksURL, err = cfg.jwksURL()
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	// Issuer and audience are required on purpose: a service that forgot them
@@ -139,14 +174,30 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 		return nil, fmt.Errorf("%w: Audience is required", ErrInvalidConfig)
 	}
 
-	// Start with an empty key cache; refresh fills it.
+	// Start with an empty key cache; loading fills it.
 	v := &Verifier{
 		jwksURL:         jwksURL,
+		jwksFile:        file,
 		issuer:          cfg.Issuer,
 		audience:        cfg.Audience,
 		client:          httpClient(cfg.HTTPClient),
 		refreshInterval: defaultRefreshInterval,
 		keys:            make(map[string]any),
+	}
+
+	// A key file is configuration, not a server that can have a bad day: if it
+	// is unusable now, say so at startup instead of answering 503 later.
+	if file != "" {
+		keys, err := v.readFile()
+		if err != nil {
+			return nil, fmt.Errorf("%w: JWKSFile %q: %w", ErrInvalidConfig, file, err)
+		}
+
+		v.keys = keys
+		v.lastAttempt = time.Now()
+		v.refreshInterval = defaultFileRefreshInterval
+
+		return v, nil
 	}
 
 	// First fetch. If it fails, refresh logs it and the cache stays empty;
@@ -349,7 +400,7 @@ func (v *Verifier) refresh(ctx context.Context) {
 	// On failure keep whatever keys we had: old keys beat no keys.
 	keys, err := v.fetch(ctx)
 	if err != nil {
-		slog.WarnContext(ctx, "authkit: fetching verification keys failed", "url", v.jwksURL, "err", err)
+		slog.WarnContext(ctx, "authkit: loading verification keys failed", "source", v.source(), "err", err)
 		return
 	}
 
@@ -361,8 +412,45 @@ func (v *Verifier) refresh(ctx context.Context) {
 	slog.DebugContext(ctx, "authkit: verification keys loaded", "count", len(keys))
 }
 
-// fetch downloads and parses the key set. It does not touch the cache.
+// source says where the keys come from, for log lines.
+func (v *Verifier) source() string {
+	if v.jwksFile != "" {
+		return v.jwksFile
+	}
+
+	return v.jwksURL
+}
+
+// readFile loads and parses the key set from JWKSFile, with the same size cap
+// as a download.
+func (v *Verifier) readFile() (map[string]any, error) {
+	f, err := os.Open(v.jwksFile)
+	if err != nil {
+		return nil, fmt.Errorf("open: %w", err)
+	}
+
+	defer func() { _ = f.Close() }()
+
+	// One byte past the cap, so an oversized file is detected, not truncated.
+	body, err := io.ReadAll(io.LimitReader(f, maxJWKSResponseBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read: %w", err)
+	}
+
+	if len(body) > maxJWKSResponseBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxJWKSResponseBytes)
+	}
+
+	return parseKeySet(body)
+}
+
+// fetch loads and parses the key set, from the file or the auth server. It does
+// not touch the cache.
 func (v *Verifier) fetch(ctx context.Context) (map[string]any, error) {
+	if v.jwksFile != "" {
+		return v.readFile()
+	}
+
 	// The request carries ctx, so a cancelled caller stops the download.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
 	if err != nil {
