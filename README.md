@@ -11,14 +11,9 @@ user may do, stays in your service.
 
 ## Install
 
-The module is private, so tell Go not to use the public proxy for it:
-
 ```bash
-go env -w GOPRIVATE=github.com/hexbytedev/*
 go get github.com/hexbytedev/authkit
 ```
-
-CI and Docker builds need a GitHub token with read access to fetch it.
 
 Requires Go 1.27 or newer.
 
@@ -26,9 +21,9 @@ Requires Go 1.27 or newer.
 
 ```go
 v, err := authkit.New(ctx, authkit.Config{
-	BaseURL:  "https://authtest.hexbyte.dev", // the auth server
-	Issuer:   "https://authtest.hexbyte.dev", // its BETTER_AUTH_SERVER_URL
-	Audience: "https://app.hexbyte.dev",      // its CLIENT_URL
+	BaseURL:  "https://auth.example.com", // the auth server
+	Issuer:   "https://auth.example.com", // its BETTER_AUTH_SERVER_URL
+	Audience: "https://app.example.com",  // its CLIENT_URL
 })
 if err != nil {
 	return err // bad config; a failed key fetch is not an error here
@@ -56,6 +51,10 @@ Without Gin: `authkit.BearerToken(header)`, then `v.Verify(ctx, token)`.
 | `aud` | does not contain `Config.Audience` |
 | `sub` | missing or blank |
 
+A verified token also gives `Claims.Email` and `Claims.EmailVerified` when the auth server puts them in
+the payload (the standard `email` / `email_verified` claims, or Better Auth's `user.email` /
+`user.emailVerified`). Only trust `Email` when `EmailVerified` is true.
+
 ## Errors
 
 | Error | Meaning | Answer with |
@@ -82,5 +81,5 @@ are rejected.
 
 ```bash
 go test -race ./...
-golangci-lint run ./...   # needs a golangci-lint built with Go >= 1.27.3
+golangci-lint run ./...   # needs golangci-lint v2.15.0 or newer
 ```

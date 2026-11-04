@@ -441,3 +441,41 @@ func TestBearerToken(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifyReadsEmailClaims(t *testing.T) {
+	pub, priv := edKey(t)
+	v := newVerifier(t, newKeyServer(t, edJWK("ed", pub)).config())
+
+	nested := func(email string, verified bool) jwt.MapClaims {
+		return with(validClaims(), "user", map[string]any{"id": "u1", "email": email, "emailVerified": verified})
+	}
+
+	tests := []struct {
+		name         string
+		claims       jwt.MapClaims
+		wantEmail    string
+		wantVerified bool
+	}{
+		{"no email in token", validClaims(), "", false},
+		{"Better Auth nested, verified", nested("a@example.com", true), "a@example.com", true},
+		{"Better Auth nested, unverified", nested("a@example.com", false), "a@example.com", false},
+		{"standard OIDC claims", with(with(validClaims(), "email", "b@example.com"), "email_verified", true), "b@example.com", true},
+		{"top level beats nested", with(with(nested("old@example.com", true), "email", "new@example.com"), "email_verified", false), "new@example.com", false},
+		{"verified flag without an email", nested("", true), "", false},
+		{"padding trimmed", nested("  a@example.com ", true), "a@example.com", true},
+		{"wrong types are ignored", with(with(validClaims(), "email", 5), "user", "not-an-object"), "", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", tt.claims))
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if got.Email != tt.wantEmail || got.EmailVerified != tt.wantVerified {
+				t.Fatalf("email=%q verified=%v, want %q %v", got.Email, got.EmailVerified, tt.wantEmail, tt.wantVerified)
+			}
+		})
+	}
+}
