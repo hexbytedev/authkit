@@ -22,8 +22,8 @@ Requires Go 1.27 or newer.
 ```go
 v, err := authkit.New(ctx, authkit.Config{
 	BaseURL:  "https://auth.example.com", // the auth server
-	Issuer:   "https://auth.example.com", // its BETTER_AUTH_SERVER_URL
-	Audience: "https://app.example.com",  // its CLIENT_URL
+	Issuer:   "https://auth.example.com", // the token's "iss": by default the server's own URL
+	Audience: "https://auth.example.com", // the token's "aud": by default the server's own URL too
 })
 if err != nil {
 	return err // bad config; a failed key fetch is not an error here
@@ -37,6 +37,23 @@ api.GET("/me", func(c *gin.Context) {
 ```
 
 Without Gin: `authkit.BearerToken(header)`, then `v.Verify(ctx, token)`.
+
+### Finding the right `Issuer` and `Audience`
+
+Both must equal what the token says, so copy them from a real token, not from a
+guess. Better Auth's JWT plugin sets `iss` and `aud` to the server's own base URL
+(`baseURL`) unless the server sets `jwt.issuer` / `jwt.audience`. The audience is
+therefore **not** your app's URL by default. If every token gets 401, compare
+these first.
+
+Read them from one real token, locally (do not paste live tokens into websites):
+
+```bash
+printf '%s' "$TOKEN" | cut -d. -f2 | python3 -c 'import sys,base64,json; s=sys.stdin.read().strip(); print(json.dumps(json.loads(base64.urlsafe_b64decode(s+"="*(-len(s)%4))),indent=2))'
+```
+
+`ginauth` logs the reason for a refused token at debug level
+(`ginauth: rejecting token`), for example `token has invalid audience`.
 
 ## What a token must pass
 
