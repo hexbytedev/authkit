@@ -38,16 +38,22 @@ const (
 	// tokens with made-up key ids cannot turn into a flood against the auth server.
 	defaultRefreshInterval = time.Minute
 
-	// While no key is cached at all (the auth server was down at startup), every
-	// request fails with 503, so retry much sooner than refreshInterval. Still a
-	// limit, so a flood of requests cannot flood the auth server.
-	defaultEmptyRetryInterval = 2 * time.Second
-
 	// Reading a local file is cheap and cannot flood anyone, so a rotated file is
 	// picked up sooner than a rotated remote key set.
 	defaultFileRefreshInterval = 5 * time.Second
 
 	defaultHTTPTimeout = 10 * time.Second
+
+	// The wait between startup attempts doubles up to this.
+	maxStartupBackoff = 5 * time.Second
+)
+
+// How long New keeps trying to load the keys before it gives up, and how long it
+// waits after the first failed attempt. Variables, not constants, so tests can
+// shrink them.
+var (
+	startupTimeout = 30 * time.Second
+	startupBackoff = 500 * time.Millisecond
 )
 
 // allowedAlgs pins verification to asymmetric algorithms. Without the pin a token
@@ -61,8 +67,10 @@ var allowedAlgs = []string{
 }
 
 var (
-	// ErrKeysNotLoaded means no key set has been fetched yet. It is an outage on
-	// our side, not a bad token: callers should answer 503, not 401.
+	// ErrKeysNotLoaded means no key set could be fetched. New returns it (wrapped)
+	// when the auth server stays unreachable for 30 seconds, so a service that
+	// cannot check tokens does not start. It is an outage on our side, not a bad
+	// token: a custom verifier that returns it should be answered with 503, not 401.
 	ErrKeysNotLoaded = errors.New("authkit: verification keys are not loaded")
 
 	// ErrInvalidToken wraps every reason a token is rejected.
@@ -142,10 +150,6 @@ type Verifier struct {
 	client          *http.Client
 	refreshInterval time.Duration
 
-	// emptyRetryInterval replaces refreshInterval while the cache is empty,
-	// when it is the shorter of the two.
-	emptyRetryInterval time.Duration
-
 	mu   sync.RWMutex
 	keys map[string]any
 
@@ -157,9 +161,11 @@ type Verifier struct {
 
 // New validates cfg and loads the key set once.
 //
-// With BaseURL, a failed first fetch does not stop the service from starting:
-// it is logged, tokens are refused with ErrKeysNotLoaded, and the fetch is
-// retried on demand. With JWKSFile, a file that cannot be read or holds no usable
+// With BaseURL, New asks the auth server for its keys and, if that fails, tries
+// again for up to 30 seconds (the auth server may be starting at the same time).
+// If no key set has arrived by then, New returns an error satisfying
+// errors.Is(err, ErrKeysNotLoaded): a service that cannot check a single token
+// should not start. With JWKSFile, a file that cannot be read or holds no usable
 // key is a configuration mistake, so New returns ErrInvalidConfig.
 func New(ctx context.Context, cfg Config) (*Verifier, error) {
 	// Keys come from a file or from the auth server, never both: nobody should
@@ -206,8 +212,6 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 		client:          httpClient(cfg.HTTPClient),
 		refreshInterval: defaultRefreshInterval,
 		keys:            make(map[string]any),
-
-		emptyRetryInterval: defaultEmptyRetryInterval,
 	}
 
 	// A key file is configuration, not a server that can have a bad day: if it
@@ -225,9 +229,9 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 		return v, nil
 	}
 
-	// First fetch. If it fails, refresh logs it and the cache stays empty;
-	// Verify will try again on demand.
-	v.refresh(ctx)
+	if err := v.loadAtStart(ctx); err != nil {
+		return nil, err
+	}
 
 	return v, nil
 }
@@ -479,6 +483,48 @@ func (v *Verifier) keyCount() int {
 	return len(v.keys)
 }
 
+// loadAtStart fetches the first key set, retrying with a growing pause until
+// startupTimeout (or the caller's ctx) runs out. Unlike refresh it is not rate
+// limited: nothing is cached yet, and New is the only caller.
+func (v *Verifier) loadAtStart(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, startupTimeout)
+	defer cancel()
+
+	pause := startupBackoff
+
+	for {
+		fetchCtx, cancelFetch := context.WithTimeout(ctx, defaultHTTPTimeout)
+		keys, err := v.fetch(fetchCtx)
+
+		cancelFetch()
+
+		if err == nil {
+			v.mu.Lock()
+			v.keys = keys
+			v.mu.Unlock()
+
+			// Counts as the first attempt for the rate limit in refresh.
+			v.refreshMu.Lock()
+			v.lastAttempt = time.Now()
+			v.refreshMu.Unlock()
+
+			slog.DebugContext(ctx, "authkit: verification keys loaded", "count", len(keys))
+
+			return nil
+		}
+
+		slog.WarnContext(ctx, "authkit: loading verification keys failed", "source", v.source(), "err", err)
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: no key set from %s: %w", ErrKeysNotLoaded, v.source(), err)
+		case <-time.After(pause):
+		}
+
+		pause = min(pause*2, maxStartupBackoff)
+	}
+}
+
 // refresh fetches the key set unless an attempt was made within the refresh
 // interval. Failures are logged and leave the cached keys in place.
 func (v *Verifier) refresh(ctx context.Context) {
@@ -487,14 +533,8 @@ func (v *Verifier) refresh(ctx context.Context) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 
-	// With nothing cached every request fails, so wait less before trying again.
-	wait := v.refreshInterval
-	if v.keyCount() == 0 {
-		wait = min(wait, v.emptyRetryInterval)
-	}
-
 	// Tried recently (whether it worked or not)? Don't ask the server again yet.
-	if !v.lastAttempt.IsZero() && time.Since(v.lastAttempt) < wait {
+	if !v.lastAttempt.IsZero() && time.Since(v.lastAttempt) < v.refreshInterval {
 		return
 	}
 

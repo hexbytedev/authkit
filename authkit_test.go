@@ -398,62 +398,20 @@ func TestConfigJWKSURL(t *testing.T) {
 	}
 }
 
-// While no key is cached, a failed fetch must not lock us out for a full
-// refreshInterval: the auth server is often up a few seconds later.
-func TestEmptyCacheRetriesSoonerThanRefreshInterval(t *testing.T) {
-	pub, priv := edKey(t)
-	ks := newKeyServer(t, edJWK("ed", pub))
-	ks.setStatus(http.StatusInternalServerError)
-
-	v := newVerifier(t, ks.config())
-	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
-
-	// Deliberately NOT v.refreshInterval = 0: the full minute stays in force.
-	v.emptyRetryInterval = 10 * time.Millisecond
-
-	if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
-		t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
-	}
-
-	ks.setStatus(http.StatusOK)
-	time.Sleep(30 * time.Millisecond)
-
-	if _, err := v.Verify(context.Background(), token); err != nil {
-		t.Fatalf("after the auth server recovered: %v", err)
-	}
-}
-
-// The short retry is still a limit: a flood of requests with an empty cache must
-// not become a flood against the auth server.
-func TestEmptyCacheRetryIsRateLimited(t *testing.T) {
-	pub, priv := edKey(t)
-	ks := newKeyServer(t, edJWK("ed", pub))
-	ks.setStatus(http.StatusInternalServerError)
-
-	v := newVerifier(t, ks.config())
-	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
-
-	v.emptyRetryInterval = time.Hour
-
-	before := ks.hits.Load()
-
-	for range 20 {
-		if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
-			t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
-		}
-	}
-
-	if got := ks.hits.Load() - before; got != 0 {
-		t.Fatalf("auth server was asked %d more times, want 0", got)
-	}
-}
-
 // One caller who gives up mid-fetch must not make the fetch fail for the others
 // waiting behind it: the download belongs to the verifier, not to that request.
 func TestCancelledCallerDoesNotSpoilTheFetchForOthers(t *testing.T) {
 	pub, priv := edKey(t)
 
-	body, err := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("ed", pub)}})
+	pubOther, _ := edKey(t)
+
+	// Before the test arms the server it knows only "zz"; afterwards also "ed".
+	oldBody, err := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("zz", pubOther)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	body, err := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("zz", pubOther), edJWK("ed", pub)}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -466,9 +424,9 @@ func TestCancelledCallerDoesNotSpoilTheFetchForOthers(t *testing.T) {
 	)
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		// The first fetch (inside New) fails, so the cache starts empty.
+		// The first fetch (inside New) works, but the key "ed" is not in it yet.
 		if !armed.Load() {
-			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write(oldBody)
 			return
 		}
 
@@ -482,8 +440,8 @@ func TestCancelledCallerDoesNotSpoilTheFetchForOthers(t *testing.T) {
 	cfg := Config{BaseURL: srv.URL, Issuer: testIssuer, Audience: testAudience, HTTPClient: srv.Client()}
 	v := newVerifier(t, cfg)
 
-	// Rate limit stays in force, so B cannot simply fetch for itself after A fails.
-	v.emptyRetryInterval = time.Hour
+	// The one-minute rate limit stays in force, so B cannot simply fetch for itself
+	// after A's fetch fails; only this first, eligible attempt is allowed.
 	v.lastAttempt = time.Time{}
 
 	armed.Store(true)
@@ -594,15 +552,22 @@ func TestLogsDoNotLeakBaseURLPassword(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(old) })
 
 	// Port 1 refuses the connection at once, so New logs the plain-http warning
-	// and then the failed fetch.
+	// and then the failed fetch, and finally gives up.
+	fastStartup(t, 100*time.Millisecond, 20*time.Millisecond)
+
 	_, err := New(context.Background(), Config{
 		BaseURL:           "http://user:hunter2@127.0.0.1:1",
 		AllowInsecureHTTP: true,
 		Issuer:            testIssuer,
 		Audience:          testAudience,
 	})
-	if err != nil {
-		t.Fatal(err)
+	if !errors.Is(err, ErrKeysNotLoaded) {
+		t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
+	}
+
+	// The returned error ends up in the caller's logs too.
+	if strings.Contains(err.Error(), "hunter2") {
+		t.Fatalf("the password is in the error: %v", err)
 	}
 
 	logged := buf.String()
@@ -616,24 +581,80 @@ func TestLogsDoNotLeakBaseURLPassword(t *testing.T) {
 	}
 }
 
-func TestKeysNotLoadedThenRecover(t *testing.T) {
+// fastStartup shrinks the startup wait so a test does not take 30 seconds.
+func fastStartup(t *testing.T, timeout, backoff time.Duration) {
+	t.Helper()
+
+	oldTimeout, oldBackoff := startupTimeout, startupBackoff
+	startupTimeout, startupBackoff = timeout, backoff
+
+	t.Cleanup(func() { startupTimeout, startupBackoff = oldTimeout, oldBackoff })
+}
+
+// A service that cannot load its keys must not start and then answer 503 to
+// everybody: New waits for the auth server a while, then fails.
+func TestNewRetriesUntilTheAuthServerAnswers(t *testing.T) {
+	fastStartup(t, 5*time.Second, 20*time.Millisecond)
+
 	pub, priv := edKey(t)
 	ks := newKeyServer(t, edJWK("ed", pub))
 	ks.setStatus(http.StatusInternalServerError)
 
-	v := newVerifier(t, ks.config())
-	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		ks.setStatus(http.StatusOK)
+	}()
 
-	if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
+	v := newVerifier(t, ks.config())
+
+	if ks.hits.Load() < 2 {
+		t.Fatalf("auth server was asked %d times, want a retry", ks.hits.Load())
+	}
+
+	if _, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())); err != nil {
+		t.Fatalf("after the auth server came up: %v", err)
+	}
+}
+
+func TestNewFailsWhenKeysNeverLoad(t *testing.T) {
+	fastStartup(t, 150*time.Millisecond, 20*time.Millisecond)
+
+	pub, _ := edKey(t)
+	ks := newKeyServer(t, edJWK("ed", pub))
+	ks.setStatus(http.StatusInternalServerError)
+
+	v, err := New(context.Background(), ks.config())
+	if !errors.Is(err, ErrKeysNotLoaded) {
 		t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
 	}
 
-	ks.setStatus(http.StatusOK)
+	if v != nil {
+		t.Fatal("New returned a verifier although no key was loaded")
+	}
 
-	v.refreshInterval = 0
+	if errors.Is(err, ErrInvalidConfig) {
+		t.Fatal("an unreachable server is not a config error")
+	}
+}
 
-	if _, err := v.Verify(context.Background(), token); err != nil {
-		t.Fatalf("after the auth server recovered: %v", err)
+func TestNewStopsWhenItsContextIsCancelled(t *testing.T) {
+	fastStartup(t, time.Minute, 20*time.Millisecond)
+
+	pub, _ := edKey(t)
+	ks := newKeyServer(t, edJWK("ed", pub))
+	ks.setStatus(http.StatusInternalServerError)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+
+	if _, err := New(ctx, ks.config()); !errors.Is(err, ErrKeysNotLoaded) {
+		t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
+	}
+
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("New kept waiting for %v after its context was cancelled", took)
 	}
 }
 
@@ -718,7 +739,7 @@ func TestParseKeySetRejectsX25519(t *testing.T) {
 }
 
 func TestRedirectToPlainHTTPIsRefused(t *testing.T) {
-	pub, priv := edKey(t)
+	pub, _ := edKey(t)
 
 	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		body, _ := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("ed", pub)}})
@@ -731,15 +752,15 @@ func TestRedirectToPlainHTTPIsRefused(t *testing.T) {
 	}))
 	t.Cleanup(secure.Close)
 
-	v := newVerifier(t, Config{
+	fastStartup(t, 100*time.Millisecond, 20*time.Millisecond)
+
+	_, err := New(context.Background(), Config{
 		BaseURL:    secure.URL,
 		Issuer:     testIssuer,
 		Audience:   testAudience,
 		HTTPClient: secure.Client(),
 	})
-
-	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
-	if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
+	if !errors.Is(err, ErrKeysNotLoaded) {
 		t.Fatalf("err = %v, want ErrKeysNotLoaded (keys from a downgraded redirect must not be used)", err)
 	}
 }

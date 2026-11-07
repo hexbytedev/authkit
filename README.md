@@ -116,7 +116,7 @@ the token's own flags disagree. Only trust `Email` when `EmailVerified` is true.
 | ------------------------------------ | --------------------------------------------- | -------------- |
 | `ErrInvalidToken` (wraps the reason) | the token failed a check                      | 401            |
 | `ErrNoSubject`                       | valid token that names nobody                 | 401            |
-| `ErrKeysNotLoaded`                   | the key set could not be fetched yet          | 503            |
+| `ErrKeysNotLoaded`                   | from `New`: no key set within 30 seconds      | fail to start  |
 | `ErrInvalidConfig`                   | from `New` only (also an unusable `JWKSFile`) | fix the config |
 
 `ginauth.Require` already answers this way. A token that names nobody comes back as
@@ -124,10 +124,14 @@ the token's own flags disagree. Only trust `Email` when `EmailVerified` is true.
 
 ## Keys
 
-The key set is fetched once in `New` and cached; verification is local. It is
-fetched again only when a token names an unknown key id, at most once a minute.
-So a rotated key is picked up without a restart, and an auth server that was down
-at startup is retried on demand, every 2 seconds while no key is cached. A failed or
+The key set is fetched in `New` and cached; verification is local. If the auth
+server does not answer, `New` retries for up to 30 seconds (it may be starting at the
+same time as your service), then returns an error satisfying
+`errors.Is(err, authkit.ErrKeysNotLoaded)`. A service that cannot check a single token
+does not start.
+
+After that the keys are fetched again only when a token names an unknown key id, at
+most once a minute. So a rotated key is picked up without a restart. A failed or
 empty fetch keeps the cached keys.
 
 `BaseURL` is the server's address, with no `?query` or `#fragment` (`New` returns
