@@ -63,7 +63,8 @@ var (
 	// ErrInvalidToken wraps every reason a token is rejected.
 	ErrInvalidToken = errors.New("authkit: invalid token")
 
-	// ErrNoSubject means the token verified but names nobody.
+	// ErrNoSubject means the token verified but names nobody. Verify returns it
+	// wrapped in ErrInvalidToken, so both errors.Is checks work.
 	ErrNoSubject = errors.New("authkit: token has no subject")
 
 	// ErrInvalidConfig is returned by New for a configuration it refuses to run with.
@@ -309,7 +310,7 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	// "sub" is the user's id on the auth server: the whole point of the token.
 	sub, err := parsed.Claims.GetSubject()
 	if err != nil || strings.TrimSpace(sub) == "" {
-		return Claims{}, ErrNoSubject
+		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, ErrNoSubject)
 	}
 
 	claims := Claims{Subject: sub}

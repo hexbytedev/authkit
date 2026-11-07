@@ -239,6 +239,36 @@ func TestVerify(t *testing.T) {
 	}
 }
 
+// ErrInvalidToken promises to wrap every reason a token is rejected, so a caller
+// that answers 401 for it must also catch a token that names nobody. The older
+// check, errors.Is(err, ErrNoSubject), has to keep working too.
+func TestNoSubjectIsAlsoAnInvalidToken(t *testing.T) {
+	pub, priv := edKey(t)
+	v := newVerifier(t, newKeyServer(t, edJWK("ed", pub)).config())
+
+	tests := []struct {
+		name   string
+		claims jwt.MapClaims
+	}{
+		{"no subject", without(validClaims(), "sub")},
+		{"blank subject", with(validClaims(), "sub", "  ")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", tt.claims))
+
+			if !errors.Is(err, ErrNoSubject) {
+				t.Fatalf("err = %v, want it to satisfy ErrNoSubject", err)
+			}
+
+			if !errors.Is(err, ErrInvalidToken) {
+				t.Fatalf("err = %v, want it to satisfy ErrInvalidToken too", err)
+			}
+		})
+	}
+}
+
 func TestNewRejectsBadConfig(t *testing.T) {
 	good := Config{BaseURL: "https://auth.test", Issuer: testIssuer, Audience: testAudience}
 
