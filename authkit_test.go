@@ -303,6 +303,28 @@ func TestSubjectIsReturnedAsIs(t *testing.T) {
 	}
 }
 
+// RFC 7519: "iss" and "aud" are strings; only a value containing ":" must be a
+// URI. A plain name is as good as a URL, and the comparison is exact.
+func TestIssuerAndAudienceCanBePlainNames(t *testing.T) {
+	pub, priv := edKey(t)
+	cfg := newKeyServer(t, edJWK("ed", pub)).config()
+	cfg.Issuer = "hexbyte-auth"
+	cfg.Audience = "hr-app"
+
+	v := newVerifier(t, cfg)
+	claims := with(with(validClaims(), "iss", "hexbyte-auth"), "aud", "hr-app")
+
+	if _, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", claims)); err != nil {
+		t.Fatalf("plain-name issuer and audience: %v", err)
+	}
+
+	// Exact, case-sensitive match: no folding, no guessing.
+	claims = with(claims, "aud", "HR-App")
+	if _, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", claims)); err == nil {
+		t.Fatal("audience with different case was accepted")
+	}
+}
+
 func TestNewRejectsBadConfig(t *testing.T) {
 	good := Config{BaseURL: "https://auth.test", Issuer: testIssuer, Audience: testAudience}
 

@@ -97,11 +97,13 @@ type Config struct {
 	JWKSFile string
 
 	// Issuer must equal the token's "iss" claim exactly (spaces around the value
-	// you give here are removed first). Better Auth sets "iss" to
+	// you give here are removed first). It is a plain string: a URL or just a
+	// name, whatever the auth server writes. No URL check is made. Better Auth sets "iss" to
 	// its own baseURL unless the server sets jwt.issuer. Copy it from a real token.
 	Issuer string
 
-	// Audience must appear in the token's "aud" claim. Better Auth sets "aud" to
+	// Audience must appear in the token's "aud" claim. Like Issuer, it can be a
+	// URL or just a name, compared exactly. Better Auth sets "aud" to
 	// its own baseURL (not your app's URL) unless the server sets jwt.audience.
 	// Copy it from a real token.
 	Audience string

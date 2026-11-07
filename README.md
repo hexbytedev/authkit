@@ -25,8 +25,8 @@ Requires Go 1.27 or newer.
 ```go
 v, err := authkit.New(ctx, authkit.Config{
 	BaseURL:  "https://auth.example.com", // the auth server
-	Issuer:   "https://auth.example.com", // the token's "iss": the auth server's own URL
-	Audience: "https://app.example.com",  // the token's "aud": whatever the server puts there
+	Issuer:   "https://auth.example.com", // the token's "iss", copied exactly (a URL or any name)
+	Audience: "https://app.example.com",  // the token's "aud", copied exactly (a URL or any name)
 })
 if err != nil {
 	return err // bad config; a failed key fetch is not an error here
@@ -43,8 +43,9 @@ Without Gin: `authkit.BearerToken(header)`, then `v.Verify(ctx, token)`.
 
 ### Finding the right `Issuer` and `Audience`
 
-Both must equal what the token says, so copy them from a real token, not from a
-guess. Our server sets `iss` to its own URL and `aud` to a different value (it sets
+Both must equal what the token says, character for character, so copy them from a
+real token, not from a guess. They are plain strings: a URL, or just a name such as
+`hexbyte-auth` (RFC 7519 allows any string; only a value containing `:` must be a URI). Our server sets `iss` to its own URL and `aud` to a different value (it sets
 `jwt.audience`). A stock Better Auth sets both to its own base URL (`baseURL`), so
 the audience is **not** your app's URL unless the server is told to make it so. If
 every token gets 401, compare these first.
