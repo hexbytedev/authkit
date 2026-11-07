@@ -38,6 +38,11 @@ const (
 	// tokens with made-up key ids cannot turn into a flood against the auth server.
 	defaultRefreshInterval = time.Minute
 
+	// While no key is cached at all (the auth server was down at startup), every
+	// request fails with 503, so retry much sooner than refreshInterval. Still a
+	// limit, so a flood of requests cannot flood the auth server.
+	defaultEmptyRetryInterval = 2 * time.Second
+
 	// Reading a local file is cheap and cannot flood anyone, so a rotated file is
 	// picked up sooner than a rotated remote key set.
 	defaultFileRefreshInterval = 5 * time.Second
@@ -131,6 +136,10 @@ type Verifier struct {
 	client          *http.Client
 	refreshInterval time.Duration
 
+	// emptyRetryInterval replaces refreshInterval while the cache is empty,
+	// when it is the shorter of the two.
+	emptyRetryInterval time.Duration
+
 	mu   sync.RWMutex
 	keys map[string]any
 
@@ -185,6 +194,8 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 		client:          httpClient(cfg.HTTPClient),
 		refreshInterval: defaultRefreshInterval,
 		keys:            make(map[string]any),
+
+		emptyRetryInterval: defaultEmptyRetryInterval,
 	}
 
 	// A key file is configuration, not a server that can have a bad day: if it
@@ -438,8 +449,14 @@ func (v *Verifier) refresh(ctx context.Context) {
 	v.refreshMu.Lock()
 	defer v.refreshMu.Unlock()
 
+	// With nothing cached every request fails, so wait less before trying again.
+	wait := v.refreshInterval
+	if v.keyCount() == 0 {
+		wait = min(wait, v.emptyRetryInterval)
+	}
+
 	// Tried recently (whether it worked or not)? Don't ask the server again yet.
-	if !v.lastAttempt.IsZero() && time.Since(v.lastAttempt) < v.refreshInterval {
+	if !v.lastAttempt.IsZero() && time.Since(v.lastAttempt) < wait {
 		return
 	}
 

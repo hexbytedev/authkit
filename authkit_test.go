@@ -326,6 +326,56 @@ func TestConfigJWKSURL(t *testing.T) {
 	}
 }
 
+// While no key is cached, a failed fetch must not lock us out for a full
+// refreshInterval: the auth server is often up a few seconds later.
+func TestEmptyCacheRetriesSoonerThanRefreshInterval(t *testing.T) {
+	pub, priv := edKey(t)
+	ks := newKeyServer(t, edJWK("ed", pub))
+	ks.setStatus(http.StatusInternalServerError)
+
+	v := newVerifier(t, ks.config())
+	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+
+	// Deliberately NOT v.refreshInterval = 0: the full minute stays in force.
+	v.emptyRetryInterval = 10 * time.Millisecond
+
+	if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
+		t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
+	}
+
+	ks.setStatus(http.StatusOK)
+	time.Sleep(30 * time.Millisecond)
+
+	if _, err := v.Verify(context.Background(), token); err != nil {
+		t.Fatalf("after the auth server recovered: %v", err)
+	}
+}
+
+// The short retry is still a limit: a flood of requests with an empty cache must
+// not become a flood against the auth server.
+func TestEmptyCacheRetryIsRateLimited(t *testing.T) {
+	pub, priv := edKey(t)
+	ks := newKeyServer(t, edJWK("ed", pub))
+	ks.setStatus(http.StatusInternalServerError)
+
+	v := newVerifier(t, ks.config())
+	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+
+	v.emptyRetryInterval = time.Hour
+
+	before := ks.hits.Load()
+
+	for range 20 {
+		if _, err := v.Verify(context.Background(), token); !errors.Is(err, ErrKeysNotLoaded) {
+			t.Fatalf("err = %v, want ErrKeysNotLoaded", err)
+		}
+	}
+
+	if got := ks.hits.Load() - before; got != 0 {
+		t.Fatalf("auth server was asked %d more times, want 0", got)
+	}
+}
+
 func TestKeysNotLoadedThenRecover(t *testing.T) {
 	pub, priv := edKey(t)
 	ks := newKeyServer(t, edJWK("ed", pub))

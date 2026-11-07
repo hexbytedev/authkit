@@ -126,7 +126,8 @@ the token's own flags disagree. Only trust `Email` when `EmailVerified` is true.
 The key set is fetched once in `New` and cached; verification is local. It is
 fetched again only when a token names an unknown key id, at most once a minute.
 So a rotated key is picked up without a restart, and an auth server that was down
-at startup is retried on demand. A failed or empty fetch keeps the cached keys.
+at startup is retried on demand, every 2 seconds while no key is cached. A failed or
+empty fetch keeps the cached keys.
 
 `BaseURL` is the server's address, with no `?query` or `#fragment` (`New` returns
 `ErrInvalidConfig` if it has one). Keys are only fetched over https
