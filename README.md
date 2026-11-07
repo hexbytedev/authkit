@@ -152,7 +152,8 @@ v, err := authkit.New(ctx, authkit.Config{
 })
 ```
 
-- Set `JWKSFile` or `BaseURL`, not both.
+- Set `JWKSFile` or `BaseURL`, not both, and leave `JWKSPath`, `AllowInsecureHTTP` and
+  `HTTPClient` unset (`New` returns `ErrInvalidConfig` otherwise).
 - The file is the same JSON the server serves (`{"keys": [...]}`), so the key
   ids are kept. A PEM file is not supported: it has no key id.
 - A file that is missing, unreadable, over 1 MiB or without a usable key makes

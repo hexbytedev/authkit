@@ -78,6 +78,18 @@ func TestRequire(t *testing.T) {
 	}
 }
 
+// A nil verifier is a setup mistake; it should stop the program at startup, not
+// panic on the first request.
+func TestRequireNilVerifierPanicsAtSetup(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Require(nil) did not panic")
+		}
+	}()
+
+	Require(nil)
+}
+
 func TestClaimsFromWithoutRequire(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 

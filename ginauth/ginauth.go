@@ -25,8 +25,13 @@ type TokenVerifier interface {
 }
 
 // Require rejects requests without a valid bearer token and stores the token's
-// claims for ClaimsFrom.
+// claims for ClaimsFrom. It panics if v is nil: that is a setup mistake, and
+// failing at startup is better than failing on the first request.
 func Require(v TokenVerifier) gin.HandlerFunc {
+	if v == nil {
+		panic("ginauth: Require needs a verifier, got nil")
+	}
+
 	return func(c *gin.Context) {
 		// 1. Pull the token out of "Authorization: Bearer <token>".
 		token, ok := authkit.BearerToken(c.GetHeader("Authorization"))

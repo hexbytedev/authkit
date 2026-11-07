@@ -86,8 +86,9 @@ type Config struct {
 	JWKSPath string
 
 	// JWKSFile is the path of a JWKS JSON file on disk: the same JSON the auth
-	// server serves at JWKSPath. When set, no network call is ever made, and
-	// BaseURL, JWKSPath, AllowInsecureHTTP and HTTPClient are not used.
+	// server serves at JWKSPath. When set, no network call is ever made, so
+	// BaseURL, JWKSPath, AllowInsecureHTTP and HTTPClient must all be left unset:
+	// New returns ErrInvalidConfig rather than silently ignoring them.
 	//
 	// The file must be readable when New runs, or New fails. To rotate keys,
 	// replace the file: it is read again when a token names an unknown key id.
@@ -95,7 +96,8 @@ type Config struct {
 	// are trusted.
 	JWKSFile string
 
-	// Issuer must equal the token's "iss" claim exactly. Better Auth sets "iss" to
+	// Issuer must equal the token's "iss" claim exactly (spaces around the value
+	// you give here are removed first). Better Auth sets "iss" to
 	// its own baseURL unless the server sets jwt.issuer. Copy it from a real token.
 	Issuer string
 
@@ -115,7 +117,8 @@ type Config struct {
 
 // Claims is what a verified token tells us about the caller.
 type Claims struct {
-	// Subject is the auth server's user id ("sub").
+	// Subject is the auth server's user id ("sub"), exactly as the token has it.
+	// A token whose "sub" is missing or only spaces is refused (ErrNoSubject).
 	Subject string
 
 	// Email is the caller's email address, or "" when the token carries none.
@@ -163,6 +166,12 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 		return nil, fmt.Errorf("%w: set BaseURL or JWKSFile, not both", ErrInvalidConfig)
 	}
 
+	// These only steer a download. Next to a file they would do nothing, and the
+	// caller would not find out; say so instead.
+	if file != "" && (cfg.JWKSPath != "" || cfg.AllowInsecureHTTP || cfg.HTTPClient != nil) {
+		return nil, fmt.Errorf("%w: JWKSPath, AllowInsecureHTTP and HTTPClient do not apply to JWKSFile", ErrInvalidConfig)
+	}
+
 	// Work out where the keys live; for the network this also refuses plain http.
 	var jwksURL string
 
@@ -189,8 +198,8 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 	v := &Verifier{
 		jwksURL:         jwksURL,
 		jwksFile:        file,
-		issuer:          cfg.Issuer,
-		audience:        cfg.Audience,
+		issuer:          strings.TrimSpace(cfg.Issuer),
+		audience:        strings.TrimSpace(cfg.Audience),
 		client:          httpClient(cfg.HTTPClient),
 		refreshInterval: defaultRefreshInterval,
 		keys:            make(map[string]any),
@@ -322,10 +331,16 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	// Checking Valid as well keeps this fail-closed even if the library ever
 	// returned an invalid token without an error.
 	if err != nil || parsed == nil || !parsed.Valid {
+		if err == nil {
+			err = errors.New("token is not valid")
+		}
+
 		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 
 	// "sub" is the user's id on the auth server: the whole point of the token.
+	// Spaces only names nobody, so refuse it; but a real id is returned as written,
+	// because trimming it would give a different id.
 	sub, err := parsed.Claims.GetSubject()
 	if err != nil || strings.TrimSpace(sub) == "" {
 		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, ErrNoSubject)
@@ -559,12 +574,21 @@ func parseKeySet(body []byte) (map[string]any, error) {
 	}
 
 	keys := make(map[string]any, len(set.Keys))
+	seen := make(map[string]bool, len(set.Keys))
 
 	for _, jwk := range set.Keys {
 		// Tokens find their key by id, so a key without one can never be used.
 		if jwk.Kid == "" {
 			continue
 		}
+
+		// Two keys with one id: we cannot know which one signs. Refuse the whole
+		// set (the caller keeps its old keys) instead of letting the last one win.
+		if seen[jwk.Kid] {
+			return nil, fmt.Errorf("key set has the key id %q twice", jwk.Kid)
+		}
+
+		seen[jwk.Kid] = true
 
 		// One bad key shouldn't throw away the good ones; skip it and log.
 		pub, err := parseJWK(jwk)

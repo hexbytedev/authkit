@@ -269,6 +269,38 @@ func TestNoSubjectIsAlsoAnInvalidToken(t *testing.T) {
 	}
 }
 
+// Padding around Issuer or Audience (a trailing newline from an env file, say)
+// must not make every token fail: New checks the trimmed value, so it has to
+// compare the trimmed value too.
+func TestNewTrimsIssuerAndAudience(t *testing.T) {
+	pub, priv := edKey(t)
+	cfg := newKeyServer(t, edJWK("ed", pub)).config()
+	cfg.Issuer = " " + testIssuer + "\n"
+	cfg.Audience = "\t" + testAudience + " "
+
+	v := newVerifier(t, cfg)
+
+	if _, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())); err != nil {
+		t.Fatalf("padded Issuer and Audience: %v", err)
+	}
+}
+
+// A blank subject names nobody, but a real one is returned exactly as the auth
+// server wrote it: trimming would turn it into a different id.
+func TestSubjectIsReturnedAsIs(t *testing.T) {
+	pub, priv := edKey(t)
+	v := newVerifier(t, newKeyServer(t, edJWK("ed", pub)).config())
+
+	got, err := v.Verify(context.Background(), sign(t, jwt.SigningMethodEdDSA, priv, "ed", with(validClaims(), "sub", " user-1 ")))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if got.Subject != " user-1 " {
+		t.Fatalf("Subject = %q, want it unchanged", got.Subject)
+	}
+}
+
 func TestNewRejectsBadConfig(t *testing.T) {
 	good := Config{BaseURL: "https://auth.test", Issuer: testIssuer, Audience: testAudience}
 
@@ -297,6 +329,22 @@ func TestNewRejectsBadConfig(t *testing.T) {
 				t.Fatalf("err = %v, want ErrInvalidConfig", err)
 			}
 		})
+	}
+}
+
+// Two keys with one id: which one signs a token is a guess, so the whole set is
+// refused (the previous keys stay in use) rather than letting the last one win.
+func TestParseKeySetRejectsDuplicateKeyID(t *testing.T) {
+	pubA, _ := edKey(t)
+	pubB, _ := edKey(t)
+
+	body, err := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("ed", pubA), edJWK("ed", pubB)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := parseKeySet(body); err == nil {
+		t.Fatal("parseKeySet accepted two keys with the same kid")
 	}
 }
 
