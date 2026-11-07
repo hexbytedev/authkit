@@ -1,6 +1,7 @@
 package authkit
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -8,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -558,6 +560,38 @@ func TestCustomHTTPClientKeepsItsRulesAndOurs(t *testing.T) {
 			t.Fatal("https to http redirect was followed")
 		}
 	})
+}
+
+// A password inside BaseURL ("http://user:secret@host") must never reach the logs.
+func TestLogsDoNotLeakBaseURLPassword(t *testing.T) {
+	var buf bytes.Buffer
+
+	old := slog.Default()
+
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	// Port 1 refuses the connection at once, so New logs the plain-http warning
+	// and then the failed fetch.
+	_, err := New(context.Background(), Config{
+		BaseURL:           "http://user:hunter2@127.0.0.1:1",
+		AllowInsecureHTTP: true,
+		Issuer:            testIssuer,
+		Audience:          testAudience,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logged := buf.String()
+
+	if !strings.Contains(logged, "plain http") || !strings.Contains(logged, "loading verification keys failed") {
+		t.Fatalf("expected both warnings in the log, got:\n%s", logged)
+	}
+
+	if strings.Contains(logged, "hunter2") {
+		t.Fatalf("the password reached the log:\n%s", logged)
+	}
 }
 
 func TestKeysNotLoadedThenRecover(t *testing.T) {

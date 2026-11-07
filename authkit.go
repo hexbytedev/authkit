@@ -249,7 +249,7 @@ func (cfg Config) jwksURL() (string, error) {
 	switch {
 	case base.Scheme == "https":
 	case base.Scheme == "http" && cfg.AllowInsecureHTTP:
-		slog.Warn("authkit: fetching verification keys over plain http", "base_url", base.String())
+		slog.Warn("authkit: fetching verification keys over plain http", "base_url", base.Redacted())
 	default:
 		return "", fmt.Errorf("%w: BaseURL must be https (got %q)", ErrInvalidConfig, base.Scheme)
 	}
@@ -526,7 +526,13 @@ func (v *Verifier) source() string {
 		return v.jwksFile
 	}
 
-	return v.jwksURL
+	// The address may carry "user:password@"; a log line must never show it.
+	u, err := url.Parse(v.jwksURL)
+	if err != nil {
+		return "(unreadable key URL)"
+	}
+
+	return u.Redacted()
 }
 
 // readFile loads and parses the key set from JWKSFile, with the same size cap
