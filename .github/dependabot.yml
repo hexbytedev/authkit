@@ -1,0 +1,9 @@
+# Keeps the commit-pinned actions in .github/workflows current, so a pin does not
+# turn into an old, unpatched version.
+version: 2
+
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
