@@ -463,6 +463,10 @@ func TestVerifyReadsEmailClaims(t *testing.T) {
 		{"top level beats nested", with(with(nested("old@example.com", true), "email", "new@example.com"), "email_verified", false), "new@example.com", false},
 		{"verified flag without an email", nested("", true), "", false},
 		{"padding trimmed", nested("  a@example.com ", true), "a@example.com", true},
+		{"blank top-level email is no email", with(with(validClaims(), "email", "   "), "email_verified", true), "", false},
+		{"blank top-level email falls through to nested", with(with(nested("a@example.com", true), "email", "   "), "email_verified", false), "a@example.com", true},
+		{"nested address keeps its own verified flag", with(with(nested("a@example.com", false), "email", "   "), "email_verified", true), "a@example.com", false},
+		{"blank nested email is no email", nested("   ", true), "", false},
 		{"wrong types are ignored", with(with(validClaims(), "email", 5), "user", "not-an-object"), "", false},
 	}
 

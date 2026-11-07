@@ -323,21 +323,36 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 // emailFrom reads the email and its verified flag. It accepts the standard OIDC
 // claims ("email", "email_verified") and Better Auth's JWT payload, which nests
 // them in a "user" object ("email", "emailVerified"). Top level wins.
+//
+// Two rules keep the answer honest: an address that is blank after trimming is
+// no address, so it is never "verified"; and the verified flag is read from the
+// same place as the address it describes, never borrowed from the other one.
 func emailFrom(c jwt.MapClaims) (email string, verified bool) {
-	if email, _ = c["email"].(string); email != "" {
+	if email = trimmedString(c["email"]); email != "" {
 		verified, _ = c["email_verified"].(bool)
-		return strings.TrimSpace(email), verified
+		return email, verified
 	}
 
+	// No usable top-level address: look in Better Auth's "user" object.
 	user, ok := c["user"].(map[string]any)
 	if !ok {
 		return "", false
 	}
 
-	email, _ = user["email"].(string)
+	if email = trimmedString(user["email"]); email == "" {
+		return "", false
+	}
+
 	verified, _ = user["emailVerified"].(bool)
 
-	return strings.TrimSpace(email), verified && email != ""
+	return email, verified
+}
+
+// trimmedString returns v without surrounding spaces, or "" when v is not a string.
+func trimmedString(v any) string {
+	s, _ := v.(string)
+
+	return strings.TrimSpace(s)
 }
 
 // key finds the public key for kid, refetching the key set once if it is unknown.
