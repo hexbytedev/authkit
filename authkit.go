@@ -217,6 +217,13 @@ func (cfg Config) jwksURL() (string, error) {
 		return "", fmt.Errorf("%w: BaseURL %q is not an absolute URL", ErrInvalidConfig, cfg.BaseURL)
 	}
 
+	// The path is added to the end of BaseURL, so a "?" or "#" would swallow it
+	// (https://host/?a=b/api/auth/jwks). Refuse instead of guessing. The check is
+	// on the text, because a bare "?" or "#" leaves no trace in the parsed URL.
+	if strings.ContainsAny(cfg.BaseURL, "?#") {
+		return "", fmt.Errorf("%w: BaseURL %q must not have a query or fragment", ErrInvalidConfig, cfg.BaseURL)
+	}
+
 	// The keys decide which tokens we trust, so they must arrive over https.
 	switch {
 	case base.Scheme == "https":

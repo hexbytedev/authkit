@@ -280,6 +280,10 @@ func TestNewRejectsBadConfig(t *testing.T) {
 		{"relative base URL", func(c *Config) { c.BaseURL = "auth.test" }},
 		{"plain http", func(c *Config) { c.BaseURL = "http://auth.test" }},
 		{"other scheme", func(c *Config) { c.BaseURL = "ftp://auth.test" }},
+		{"query in base URL", func(c *Config) { c.BaseURL = "https://auth.test/?tenant=a" }},
+		{"query without slash", func(c *Config) { c.BaseURL = "https://auth.test?tenant=a" }},
+		{"empty query mark", func(c *Config) { c.BaseURL = "https://auth.test?" }},
+		{"fragment in base URL", func(c *Config) { c.BaseURL = "https://auth.test/#top" }},
 		{"no issuer", func(c *Config) { c.Issuer = " " }},
 		{"no audience", func(c *Config) { c.Audience = "" }},
 	}

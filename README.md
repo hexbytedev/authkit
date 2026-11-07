@@ -128,8 +128,9 @@ fetched again only when a token names an unknown key id, at most once a minute.
 So a rotated key is picked up without a restart, and an auth server that was down
 at startup is retried on demand. A failed or empty fetch keeps the cached keys.
 
-Keys are only fetched over https (`AllowInsecureHTTP` exists for local
-development), redirects from https to http are refused, and responses over 1 MiB
+`BaseURL` is the server's address, with no `?query` or `#fragment` (`New` returns
+`ErrInvalidConfig` if it has one). Keys are only fetched over https
+(`AllowInsecureHTTP` exists for local development), redirects from https to http are refused, and responses over 1 MiB
 are rejected.
 
 ### From a file
