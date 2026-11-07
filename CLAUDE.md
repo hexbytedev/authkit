@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A small Go library that verifies access tokens (JWTs) from a Better Auth server, or any issuer that publishes a JWKS. It answers "who is the caller"; mapping the subject to a user of the consuming service and deciding permissions stay out of this repo. See [README.md](README.md) for usage and the token-check and error-to-status tables.
+A small Go library that verifies access tokens (JWTs) from HexByte's own auth server, a customised Better Auth whose payload nests the user under `user` and sets its own `aud` (see the token shape in the README and `realshape_test.go`). It also works with any issuer that publishes a JWKS, but do not spend effort on supporting other issuers or token shapes. It answers "who is the caller"; mapping the subject to a user of the consuming service and deciding permissions stay out of this repo. See [README.md](README.md) for usage and the token-check and error-to-status tables.
 
 Module `github.com/hexbytedev/authkit`, Go 1.27 (toolchain 1.27.3).
 

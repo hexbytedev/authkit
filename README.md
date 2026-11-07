@@ -1,7 +1,10 @@
 # authkit
 
-Verifies access tokens from a [Better Auth](https://www.better-auth.com/) server
-(or any issuer that publishes a JWKS) and tells you who the caller is.
+Verifies access tokens from the HexByte auth server (a customised
+[Better Auth](https://www.better-auth.com/)) and tells you who the caller is. It
+is built and tested against that server's token shape. It also works with any
+issuer that publishes a JWKS and uses the standard claims, but that is not what it
+is designed for.
 
 - `authkit`: the verifier. No web framework needed.
 - `authkit/ginauth`: Gin middleware on top of it.
@@ -22,8 +25,8 @@ Requires Go 1.27 or newer.
 ```go
 v, err := authkit.New(ctx, authkit.Config{
 	BaseURL:  "https://auth.example.com", // the auth server
-	Issuer:   "https://auth.example.com", // the token's "iss": by default the server's own URL
-	Audience: "https://auth.example.com", // the token's "aud": by default the server's own URL too
+	Issuer:   "https://auth.example.com", // the token's "iss": the auth server's own URL
+	Audience: "https://app.example.com",  // the token's "aud": whatever the server puts there
 })
 if err != nil {
 	return err // bad config; a failed key fetch is not an error here
@@ -41,10 +44,10 @@ Without Gin: `authkit.BearerToken(header)`, then `v.Verify(ctx, token)`.
 ### Finding the right `Issuer` and `Audience`
 
 Both must equal what the token says, so copy them from a real token, not from a
-guess. Better Auth's JWT plugin sets `iss` and `aud` to the server's own base URL
-(`baseURL`) unless the server sets `jwt.issuer` / `jwt.audience`. The audience is
-therefore **not** your app's URL by default. If every token gets 401, compare
-these first.
+guess. Our server sets `iss` to its own URL and `aud` to a different value (it sets
+`jwt.audience`). A stock Better Auth sets both to its own base URL (`baseURL`), so
+the audience is **not** your app's URL unless the server is told to make it so. If
+every token gets 401, compare these first.
 
 Read them from one real token, locally (do not paste live tokens into websites):
 
@@ -55,35 +58,68 @@ printf '%s' "$TOKEN" | cut -d. -f2 | python3 -c 'import sys,base64,json; s=sys.s
 `ginauth` logs the reason for a refused token at debug level
 (`ginauth: rejecting token`), for example `token has invalid audience`.
 
+## The token our server issues
+
+A decoded payload looks like this (placeholder values):
+
+```json
+{
+  "iat": 1790000000,
+  "exp": 1790003600,
+  "iss": "https://auth.example.com",
+  "aud": "https://app.example.com",
+  "sub": "<user id>",
+  "user": {
+    "id": "<user id>",
+    "emailVerified": true,
+    "isTwoFactorEnabled": false,
+    "isCredentialBased": true,
+    "createdAt": "...",
+    "updatedAt": "...",
+    "image": ""
+  }
+}
+```
+
+- The user is nested under `user`, because the server builds its own payload.
+- `sub` is the user id; authkit returns it as `Claims.Subject`.
+- In the sample we captured, a token lived for one hour.
+- There is **no `email`** unless the server's payload function adds
+  `user.email`. Until it does, `Claims.Email` is empty and `EmailVerified` is false.
+
+`realshape_test.go` pins this shape, so a change in what the server sends shows up
+as a failing test, not as users who cannot log in.
+
 ## What a token must pass
 
-| Check | Rejected when |
-|---|---|
+| Check     | Rejected when                                |
+| --------- | -------------------------------------------- |
 | Algorithm | not asymmetric (`none` and HMAC are refused) |
-| Key id | names no key in the auth server's key set |
-| Signature | does not verify against that key |
-| `exp` | missing or in the past |
-| `nbf` | in the future |
-| `iss` | not exactly `Config.Issuer` |
-| `aud` | does not contain `Config.Audience` |
-| `sub` | missing or blank |
+| Key id    | names no key in the auth server's key set    |
+| Signature | does not verify against that key             |
+| `exp`     | missing or in the past                       |
+| `nbf`     | in the future                                |
+| `iss`     | not exactly `Config.Issuer`                  |
+| `aud`     | does not contain `Config.Audience`           |
+| `sub`     | missing or blank                             |
 
 A verified token also gives `Claims.Email` and `Claims.EmailVerified` when the auth server puts them in
-the payload: `email` with `email_verified` (the OIDC name) or `emailVerified` (Better Auth's default
-payload) at the top level, or `user.email` / `user.emailVerified` when the server nests the user.
-`EmailVerified` is false when the email is blank or when the token's own flags disagree. Only trust
-`Email` when `EmailVerified` is true.
+the payload. For our server that is `user.email` and `user.emailVerified`. To work with other
+servers too, the top level is read as well: `email` with `email_verified` (the OIDC name) or
+`emailVerified` (a stock Better Auth payload). `EmailVerified` is false when the email is blank or when
+the token's own flags disagree. Only trust `Email` when `EmailVerified` is true.
 
 ## Errors
 
-| Error | Meaning | Answer with |
-|---|---|---|
-| `ErrInvalidToken` (wraps the reason) | the token failed a check | 401 |
-| `ErrNoSubject` | valid token that names nobody | 401 |
-| `ErrKeysNotLoaded` | the key set could not be fetched yet | 503 |
-| `ErrInvalidConfig` | from `New` only (also an unusable `JWKSFile`) | fix the config |
+| Error                                | Meaning                                       | Answer with    |
+| ------------------------------------ | --------------------------------------------- | -------------- |
+| `ErrInvalidToken` (wraps the reason) | the token failed a check                      | 401            |
+| `ErrNoSubject`                       | valid token that names nobody                 | 401            |
+| `ErrKeysNotLoaded`                   | the key set could not be fetched yet          | 503            |
+| `ErrInvalidConfig`                   | from `New` only (also an unusable `JWKSFile`) | fix the config |
 
-`ginauth.Require` already answers this way.
+`ginauth.Require` already answers this way. A token that names nobody comes back as
+`ErrNoSubject` wrapped in `ErrInvalidToken`, so either `errors.Is` check catches it.
 
 ## Keys
 
