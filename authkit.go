@@ -662,12 +662,16 @@ func parseJWK(jwk unjwks.JWK) (any, error) {
 
 // BearerToken extracts the token from an "Authorization: Bearer <token>" header.
 func BearerToken(header string) (string, bool) {
-	// The scheme is matched exactly ("Bearer "), so "Basic ..." or a bare token
-	// is refused rather than guessed at.
-	token, found := strings.CutPrefix(header, "Bearer ")
-	token = strings.TrimSpace(token)
+	// The scheme name is case-insensitive (RFC 9110 §11.1): "bearer x" is fine.
+	// Anything else ("Basic ...", a bare token) is refused rather than guessed at.
+	const scheme = "Bearer "
 
-	if !found || token == "" {
+	if len(header) < len(scheme) || !strings.EqualFold(header[:len(scheme)], scheme) {
+		return "", false
+	}
+
+	token := strings.TrimSpace(header[len(scheme):])
+	if token == "" {
 		return "", false
 	}
 

@@ -731,7 +731,11 @@ func TestBearerToken(t *testing.T) {
 		{"Bearer abc.def.ghi", "abc.def.ghi", true},
 		{"Bearer   abc  ", "abc", true},
 		{"Bearer ", "", false},
-		{"bearer abc", "", false},
+		{"bearer abc", "abc", true},
+		{"BEARER abc", "abc", true},
+		{"Bearerabc", "", false},
+		{"Bearer", "", false},
+		{"Basic abc", "", false},
 		{"Basic dXNlcjpwYXNz", "", false},
 		{"", "", false},
 	}
