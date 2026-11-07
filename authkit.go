@@ -110,8 +110,9 @@ type Config struct {
 	// over http anyone on the path can hand us their own keys.
 	AllowInsecureHTTP bool
 
-	// HTTPClient fetches the key set. Optional; its redirect policy is replaced so
-	// a fetch can never be downgraded from https to http.
+	// HTTPClient fetches the key set. Optional. Your client is copied, not changed.
+	// A client with no Timeout gets a 10 s one, and a redirect from https to http
+	// is always refused, before your own CheckRedirect (if any) is asked.
 	HTTPClient *http.Client
 }
 
@@ -263,7 +264,9 @@ func (cfg Config) jwksURL() (string, error) {
 	return base.String() + "/" + strings.TrimPrefix(path, "/"), nil
 }
 
-// httpClient returns the client used to fetch keys, with the redirect guard set.
+// httpClient returns the client used to fetch keys. It keeps the caller's client
+// as configured, except that it always has a time limit and always refuses a
+// redirect from https to http.
 func httpClient(c *http.Client) *http.Client {
 	client := &http.Client{Timeout: defaultHTTPTimeout}
 
@@ -273,8 +276,26 @@ func httpClient(c *http.Client) *http.Client {
 		client = &clone
 	}
 
-	// Always ours, even on a caller's client, so the https guarantee holds.
-	client.CheckRedirect = refuseDowngrade
+	// A client with no time limit would let a server that never answers hold the
+	// refresh lock (and every request behind it) for as long as it likes.
+	if client.Timeout <= 0 {
+		client.Timeout = defaultHTTPTimeout
+	}
+
+	// Our guard goes first and cannot be switched off, so the https guarantee
+	// holds. The caller's own redirect rule, if any, runs after it.
+	theirs := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := refuseDowngrade(req, via); err != nil {
+			return err
+		}
+
+		if theirs != nil {
+			return theirs(req, via)
+		}
+
+		return nil
+	}
 
 	return client
 }

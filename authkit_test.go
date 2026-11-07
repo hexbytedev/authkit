@@ -497,6 +497,69 @@ func TestCancelledCallerDoesNotSpoilTheFetchForOthers(t *testing.T) {
 	}
 }
 
+// A caller's own HTTP client keeps working the way they set it up, and still
+// gets our protections: a time limit, and no downgrade to plain http.
+func TestCustomHTTPClientKeepsItsRulesAndOurs(t *testing.T) {
+	t.Run("a client with no timeout gets one", func(t *testing.T) {
+		if got := httpClient(&http.Client{}).Timeout; got <= 0 {
+			t.Fatalf("Timeout = %v, want a positive limit", got)
+		}
+	})
+
+	t.Run("the caller's own timeout is kept", func(t *testing.T) {
+		if got := httpClient(&http.Client{Timeout: 3 * time.Second}).Timeout; got != 3*time.Second {
+			t.Fatalf("Timeout = %v, want 3s", got)
+		}
+	})
+
+	t.Run("the caller's redirect rule still runs", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/start" {
+				http.Redirect(w, r, "/end", http.StatusFound)
+				return
+			}
+
+			_, _ = w.Write([]byte("ok"))
+		}))
+		t.Cleanup(srv.Close)
+
+		theirs := srv.Client()
+		theirs.CheckRedirect = func(*http.Request, []*http.Request) error { return errors.New("no redirects here") }
+
+		resp, err := httpClient(theirs).Get(srv.URL + "/start")
+		if err == nil {
+			_ = resp.Body.Close()
+
+			t.Fatal("redirect was followed although the caller's client forbids it")
+		}
+
+		if !strings.Contains(err.Error(), "no redirects here") {
+			t.Fatalf("err = %v, want the caller's own error", err)
+		}
+	})
+
+	t.Run("our downgrade guard still applies", func(t *testing.T) {
+		plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("ok")) }))
+		t.Cleanup(plain.Close)
+
+		secure := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, plain.URL, http.StatusFound)
+		}))
+		t.Cleanup(secure.Close)
+
+		// The caller's rule says "follow everything"; ours must still say no.
+		theirs := secure.Client()
+		theirs.CheckRedirect = func(*http.Request, []*http.Request) error { return nil }
+
+		resp, err := httpClient(theirs).Get(secure.URL)
+		if err == nil {
+			_ = resp.Body.Close()
+
+			t.Fatal("https to http redirect was followed")
+		}
+	})
+}
+
 func TestKeysNotLoadedThenRecover(t *testing.T) {
 	pub, priv := edKey(t)
 	ks := newKeyServer(t, edJWK("ed", pub))
