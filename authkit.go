@@ -478,8 +478,14 @@ func (v *Verifier) refresh(ctx context.Context) {
 	// Record the attempt before fetching, so a failure is rate-limited too.
 	v.lastAttempt = time.Now()
 
+	// The download serves every request waiting behind this one, so it must not
+	// die because this caller left. Keep the caller's values (logging) but not its
+	// cancellation, and give the download its own time limit instead.
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultHTTPTimeout)
+	defer cancel()
+
 	// On failure keep whatever keys we had: old keys beat no keys.
-	keys, err := v.fetch(ctx)
+	keys, err := v.fetch(fetchCtx)
 	if err != nil {
 		slog.WarnContext(ctx, "authkit: loading verification keys failed", "source", v.source(), "err", err)
 		return
@@ -532,7 +538,7 @@ func (v *Verifier) fetch(ctx context.Context) (map[string]any, error) {
 		return v.readFile()
 	}
 
-	// The request carries ctx, so a cancelled caller stops the download.
+	// The request carries ctx; refresh gives it a time limit but no caller's cancellation.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)

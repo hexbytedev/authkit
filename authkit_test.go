@@ -424,6 +424,79 @@ func TestEmptyCacheRetryIsRateLimited(t *testing.T) {
 	}
 }
 
+// One caller who gives up mid-fetch must not make the fetch fail for the others
+// waiting behind it: the download belongs to the verifier, not to that request.
+func TestCancelledCallerDoesNotSpoilTheFetchForOthers(t *testing.T) {
+	pub, priv := edKey(t)
+
+	body, err := json.Marshal(map[string]any{"keys": []map[string]string{edJWK("ed", pub)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		armed   atomic.Bool
+		started = make(chan struct{})
+		release = make(chan struct{})
+		once    sync.Once
+	)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// The first fetch (inside New) fails, so the cache starts empty.
+		if !armed.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+
+		once.Do(func() { close(started) })
+		<-release
+
+		_, _ = w.Write(body)
+	}))
+	t.Cleanup(srv.Close)
+
+	cfg := Config{BaseURL: srv.URL, Issuer: testIssuer, Audience: testAudience, HTTPClient: srv.Client()}
+	v := newVerifier(t, cfg)
+
+	// Rate limit stays in force, so B cannot simply fetch for itself after A fails.
+	v.emptyRetryInterval = time.Hour
+	v.lastAttempt = time.Time{}
+
+	armed.Store(true)
+
+	token := sign(t, jwt.SigningMethodEdDSA, priv, "ed", validClaims())
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+
+	go func() { _, _ = v.Verify(ctxA, token) }()
+
+	<-started // A is inside the download
+
+	resultB := make(chan error, 1)
+
+	go func() {
+		_, err := v.Verify(context.Background(), token)
+		resultB <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond) // let B queue up behind A
+
+	cancelA() // A leaves
+
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	select {
+	case err := <-resultB:
+		if err != nil {
+			t.Fatalf("B, who never left: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("B never got an answer")
+	}
+}
+
 func TestKeysNotLoadedThenRecover(t *testing.T) {
 	pub, priv := edKey(t)
 	ks := newKeyServer(t, edJWK("ed", pub))
