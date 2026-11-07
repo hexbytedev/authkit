@@ -320,20 +320,23 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	return claims, nil
 }
 
-// emailFrom reads the email and its verified flag. It accepts the standard OIDC
-// claims ("email", "email_verified") and Better Auth's JWT payload, which nests
-// them in a "user" object ("email", "emailVerified"). Top level wins.
+// emailFrom reads the email and its verified flag from the token's payload.
+//
+// At the top level it accepts the standard OIDC claims ("email",
+// "email_verified") and Better Auth's default payload, which is its user object
+// spread at the top level ("email", "emailVerified"). If the server nests the
+// user under "user" instead (a custom payload), that is read as a fallback. Top
+// level wins.
 //
 // Two rules keep the answer honest: an address that is blank after trimming is
 // no address, so it is never "verified"; and the verified flag is read from the
 // same place as the address it describes, never borrowed from the other one.
 func emailFrom(c jwt.MapClaims) (email string, verified bool) {
 	if email = trimmedString(c["email"]); email != "" {
-		verified, _ = c["email_verified"].(bool)
-		return email, verified
+		return email, verifiedFlag(c, "email_verified", "emailVerified")
 	}
 
-	// No usable top-level address: look in Better Auth's "user" object.
+	// No usable top-level address: look in the nested "user" object.
 	user, ok := c["user"].(map[string]any)
 	if !ok {
 		return "", false
@@ -343,9 +346,31 @@ func emailFrom(c jwt.MapClaims) (email string, verified bool) {
 		return "", false
 	}
 
-	verified, _ = user["emailVerified"].(bool)
+	return email, verifiedFlag(user, "emailVerified")
+}
 
-	return email, verified
+// verifiedFlag reads an email-verified flag that may be spelled several ways. It
+// fails closed: the answer is true only if at least one spelling is present and
+// every spelling that is present is the boolean true. A token that disagrees with
+// itself, or holds a flag that is not a boolean, is not verified.
+func verifiedFlag(claims map[string]any, names ...string) bool {
+	verified := false
+
+	for _, name := range names {
+		raw, present := claims[name]
+		if !present {
+			continue
+		}
+
+		flag, ok := raw.(bool)
+		if !ok || !flag {
+			return false
+		}
+
+		verified = true
+	}
+
+	return verified
 }
 
 // trimmedString returns v without surrounding spaces, or "" when v is not a string.

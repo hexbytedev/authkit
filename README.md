@@ -52,8 +52,10 @@ Without Gin: `authkit.BearerToken(header)`, then `v.Verify(ctx, token)`.
 | `sub` | missing or blank |
 
 A verified token also gives `Claims.Email` and `Claims.EmailVerified` when the auth server puts them in
-the payload (the standard `email` / `email_verified` claims, or Better Auth's `user.email` /
-`user.emailVerified`). Only trust `Email` when `EmailVerified` is true.
+the payload: `email` with `email_verified` (the OIDC name) or `emailVerified` (Better Auth's default
+payload) at the top level, or `user.email` / `user.emailVerified` when the server nests the user.
+`EmailVerified` is false when the email is blank or when the token's own flags disagree. Only trust
+`Email` when `EmailVerified` is true.
 
 ## Errors
 

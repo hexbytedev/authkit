@@ -467,6 +467,12 @@ func TestVerifyReadsEmailClaims(t *testing.T) {
 		{"blank top-level email falls through to nested", with(with(nested("a@example.com", true), "email", "   "), "email_verified", false), "a@example.com", true},
 		{"nested address keeps its own verified flag", with(with(nested("a@example.com", false), "email", "   "), "email_verified", true), "a@example.com", false},
 		{"blank nested email is no email", nested("   ", true), "", false},
+		{"Better Auth default: top-level camelCase, verified", with(with(validClaims(), "email", "a@example.com"), "emailVerified", true), "a@example.com", true},
+		{"Better Auth default: top-level camelCase, unverified", with(with(validClaims(), "email", "a@example.com"), "emailVerified", false), "a@example.com", false},
+		{"both spellings agree", with(with(with(validClaims(), "email", "a@example.com"), "email_verified", true), "emailVerified", true), "a@example.com", true},
+		{"spellings disagree, snake_case says no", with(with(with(validClaims(), "email", "a@example.com"), "email_verified", false), "emailVerified", true), "a@example.com", false},
+		{"spellings disagree, camelCase says no", with(with(with(validClaims(), "email", "a@example.com"), "email_verified", true), "emailVerified", false), "a@example.com", false},
+		{"flag of the wrong type is not verified", with(with(with(validClaims(), "email", "a@example.com"), "email_verified", "true"), "emailVerified", true), "a@example.com", false},
 		{"wrong types are ignored", with(with(validClaims(), "email", 5), "user", "not-an-object"), "", false},
 	}
 

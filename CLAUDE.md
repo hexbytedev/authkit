@@ -36,7 +36,7 @@ Things that span several functions in `authkit.go`:
 - **Two key sources, one cache.** `Config.BaseURL` downloads the JWKS; `Config.JWKSFile` reads it from disk (mutually exclusive). Both go through `fetch` -> `parseKeySet` and the same `key`/`refresh` path; file mode only swaps the reader (`readFile`) and uses a 5 s refresh interval. Unlike a download, a bad file at startup makes `New` fail with `ErrInvalidConfig`, so file mode never answers `ErrKeysNotLoaded`.
 - **Issuer and Audience are required** in `Config` on purpose, so a service cannot accidentally accept tokens from any issuer or for any app.
 - **Transport hardening** is in `jwksURL`, `httpClient` and `refuseDowngrade`: https only (unless `AllowInsecureHTTP`), no https -> http redirects, 1 MiB response cap. Only asymmetric algorithms are allowed (`allowedAlgs`); `none` and HMAC are refused.
-- **Email claims** (`emailFrom`) read the standard `email` / `email_verified`, falling back to Better Auth's nested `user.email` / `user.emailVerified`. `EmailVerified` is false whenever the email is empty.
+- **Email claims** (`emailFrom`) read top-level `email` with `email_verified` (OIDC) or `emailVerified` (Better Auth's default payload), falling back to a nested `user.email` / `user.emailVerified`. The flag is always read from the same place as the address. `verifiedFlag` fails closed: `EmailVerified` is false when the email is blank after trimming, when the flags disagree, or when a flag is not a boolean.
 
 ## Tests
 
