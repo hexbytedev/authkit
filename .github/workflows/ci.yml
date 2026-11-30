@@ -16,7 +16,11 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version-file: go.mod
+          # The newest 1.27.x, so a Go security patch reaches CI by itself. An exact
+          # version pinned in go.mod goes stale (and trips govulncheck) with every
+          # patch release. go.mod keeps only the minimum Go version for users.
+          go-version: "1.27"
+          check-latest: true
 
       - name: Test
         run: go test -race ./...
@@ -31,7 +35,11 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version-file: go.mod
+          # The newest 1.27.x, so a Go security patch reaches CI by itself. An exact
+          # version pinned in go.mod goes stale (and trips govulncheck) with every
+          # patch release. go.mod keeps only the minimum Go version for users.
+          go-version: "1.27"
+          check-latest: true
 
       # v2.15.0 is the first release verified to read Go 1.27.3; built with this
       # repo's Go so it matches the standard library it analyses.
