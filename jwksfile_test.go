@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -174,5 +175,32 @@ func TestFileModeBadRewriteKeepsCachedKeys(t *testing.T) {
 
 	if _, err := v.Verify(context.Background(), token); err != nil {
 		t.Fatalf("cached key was dropped after the file vanished: %v", err)
+	}
+}
+
+// Settings that only make sense for a download must not be silently ignored when
+// the keys come from a file: the caller would believe they were in force.
+func TestFileModeRejectsNetworkSettings(t *testing.T) {
+	pub, _ := edKey(t)
+	path := writeKeyFile(t, edJWK("ed", pub))
+
+	tests := []struct {
+		name   string
+		change func(*Config)
+	}{
+		{"JWKSPath", func(c *Config) { c.JWKSPath = "/keys.json" }},
+		{"AllowInsecureHTTP", func(c *Config) { c.AllowInsecureHTTP = true }},
+		{"HTTPClient", func(c *Config) { c.HTTPClient = &http.Client{} }},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := fileConfig(path)
+			tt.change(&cfg)
+
+			if _, err := New(context.Background(), cfg); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("err = %v, want ErrInvalidConfig", err)
+			}
+		})
 	}
 }

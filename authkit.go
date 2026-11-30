@@ -43,6 +43,17 @@ const (
 	defaultFileRefreshInterval = 5 * time.Second
 
 	defaultHTTPTimeout = 10 * time.Second
+
+	// The wait between startup attempts doubles up to this.
+	maxStartupBackoff = 5 * time.Second
+)
+
+// How long New keeps trying to load the keys before it gives up, and how long it
+// waits after the first failed attempt. Variables, not constants, so tests can
+// shrink them.
+var (
+	startupTimeout = 30 * time.Second
+	startupBackoff = 500 * time.Millisecond
 )
 
 // allowedAlgs pins verification to asymmetric algorithms. Without the pin a token
@@ -56,14 +67,17 @@ var allowedAlgs = []string{
 }
 
 var (
-	// ErrKeysNotLoaded means no key set has been fetched yet. It is an outage on
-	// our side, not a bad token: callers should answer 503, not 401.
+	// ErrKeysNotLoaded means no key set could be fetched. New returns it (wrapped)
+	// when the auth server stays unreachable for 30 seconds, so a service that
+	// cannot check tokens does not start. It is an outage on our side, not a bad
+	// token: a custom verifier that returns it should be answered with 503, not 401.
 	ErrKeysNotLoaded = errors.New("authkit: verification keys are not loaded")
 
 	// ErrInvalidToken wraps every reason a token is rejected.
 	ErrInvalidToken = errors.New("authkit: invalid token")
 
-	// ErrNoSubject means the token verified but names nobody.
+	// ErrNoSubject means the token verified but names nobody. Verify returns it
+	// wrapped in ErrInvalidToken, so both errors.Is checks work.
 	ErrNoSubject = errors.New("authkit: token has no subject")
 
 	// ErrInvalidConfig is returned by New for a configuration it refuses to run with.
@@ -80,8 +94,9 @@ type Config struct {
 	JWKSPath string
 
 	// JWKSFile is the path of a JWKS JSON file on disk: the same JSON the auth
-	// server serves at JWKSPath. When set, no network call is ever made, and
-	// BaseURL, JWKSPath, AllowInsecureHTTP and HTTPClient are not used.
+	// server serves at JWKSPath. When set, no network call is ever made, so
+	// BaseURL, JWKSPath, AllowInsecureHTTP and HTTPClient must all be left unset:
+	// New returns ErrInvalidConfig rather than silently ignoring them.
 	//
 	// The file must be readable when New runs, or New fails. To rotate keys,
 	// replace the file: it is read again when a token names an unknown key id.
@@ -89,26 +104,32 @@ type Config struct {
 	// are trusted.
 	JWKSFile string
 
-	// Issuer must equal the token's "iss" claim exactly. Better Auth sets it to
-	// its BETTER_AUTH_SERVER_URL.
+	// Issuer must equal the token's "iss" claim exactly (spaces around the value
+	// you give here are removed first). It is a plain string: a URL or just a
+	// name, whatever the auth server writes. No URL check is made. Better Auth sets "iss" to
+	// its own baseURL unless the server sets jwt.issuer. Copy it from a real token.
 	Issuer string
 
-	// Audience must appear in the token's "aud" claim. Better Auth sets it to
-	// its CLIENT_URL.
+	// Audience must appear in the token's "aud" claim. Like Issuer, it can be a
+	// URL or just a name, compared exactly. Better Auth sets "aud" to
+	// its own baseURL (not your app's URL) unless the server sets jwt.audience.
+	// Copy it from a real token.
 	Audience string
 
 	// AllowInsecureHTTP permits a plain-http BaseURL. For local development only:
 	// over http anyone on the path can hand us their own keys.
 	AllowInsecureHTTP bool
 
-	// HTTPClient fetches the key set. Optional; its redirect policy is replaced so
-	// a fetch can never be downgraded from https to http.
+	// HTTPClient fetches the key set. Optional. Your client is copied, not changed.
+	// A client with no Timeout gets a 10 s one, and a redirect from https to http
+	// is always refused, before your own CheckRedirect (if any) is asked.
 	HTTPClient *http.Client
 }
 
 // Claims is what a verified token tells us about the caller.
 type Claims struct {
-	// Subject is the auth server's user id ("sub").
+	// Subject is the auth server's user id ("sub"), exactly as the token has it.
+	// A token whose "sub" is missing or only spaces is refused (ErrNoSubject).
 	Subject string
 
 	// Email is the caller's email address, or "" when the token carries none.
@@ -140,9 +161,11 @@ type Verifier struct {
 
 // New validates cfg and loads the key set once.
 //
-// With BaseURL, a failed first fetch does not stop the service from starting:
-// it is logged, tokens are refused with ErrKeysNotLoaded, and the fetch is
-// retried on demand. With JWKSFile, a file that cannot be read or holds no usable
+// With BaseURL, New asks the auth server for its keys and, if that fails, tries
+// again for up to 30 seconds (the auth server may be starting at the same time).
+// If no key set has arrived by then, New returns an error satisfying
+// errors.Is(err, ErrKeysNotLoaded): a service that cannot check a single token
+// should not start. With JWKSFile, a file that cannot be read or holds no usable
 // key is a configuration mistake, so New returns ErrInvalidConfig.
 func New(ctx context.Context, cfg Config) (*Verifier, error) {
 	// Keys come from a file or from the auth server, never both: nobody should
@@ -150,6 +173,12 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 	file := strings.TrimSpace(cfg.JWKSFile)
 	if file != "" && strings.TrimSpace(cfg.BaseURL) != "" {
 		return nil, fmt.Errorf("%w: set BaseURL or JWKSFile, not both", ErrInvalidConfig)
+	}
+
+	// These only steer a download. Next to a file they would do nothing, and the
+	// caller would not find out; say so instead.
+	if file != "" && (cfg.JWKSPath != "" || cfg.AllowInsecureHTTP || cfg.HTTPClient != nil) {
+		return nil, fmt.Errorf("%w: JWKSPath, AllowInsecureHTTP and HTTPClient do not apply to JWKSFile", ErrInvalidConfig)
 	}
 
 	// Work out where the keys live; for the network this also refuses plain http.
@@ -178,8 +207,8 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 	v := &Verifier{
 		jwksURL:         jwksURL,
 		jwksFile:        file,
-		issuer:          cfg.Issuer,
-		audience:        cfg.Audience,
+		issuer:          strings.TrimSpace(cfg.Issuer),
+		audience:        strings.TrimSpace(cfg.Audience),
 		client:          httpClient(cfg.HTTPClient),
 		refreshInterval: defaultRefreshInterval,
 		keys:            make(map[string]any),
@@ -200,9 +229,9 @@ func New(ctx context.Context, cfg Config) (*Verifier, error) {
 		return v, nil
 	}
 
-	// First fetch. If it fails, refresh logs it and the cache stays empty;
-	// Verify will try again on demand.
-	v.refresh(ctx)
+	if err := v.loadAtStart(ctx); err != nil {
+		return nil, err
+	}
 
 	return v, nil
 }
@@ -215,11 +244,18 @@ func (cfg Config) jwksURL() (string, error) {
 		return "", fmt.Errorf("%w: BaseURL %q is not an absolute URL", ErrInvalidConfig, cfg.BaseURL)
 	}
 
+	// The path is added to the end of BaseURL, so a "?" or "#" would swallow it
+	// (https://host/?a=b/api/auth/jwks). Refuse instead of guessing. The check is
+	// on the text, because a bare "?" or "#" leaves no trace in the parsed URL.
+	if strings.ContainsAny(cfg.BaseURL, "?#") {
+		return "", fmt.Errorf("%w: BaseURL %q must not have a query or fragment", ErrInvalidConfig, cfg.BaseURL)
+	}
+
 	// The keys decide which tokens we trust, so they must arrive over https.
 	switch {
 	case base.Scheme == "https":
 	case base.Scheme == "http" && cfg.AllowInsecureHTTP:
-		slog.Warn("authkit: fetching verification keys over plain http", "base_url", base.String())
+		slog.Warn("authkit: fetching verification keys over plain http", "base_url", base.Redacted())
 	default:
 		return "", fmt.Errorf("%w: BaseURL must be https (got %q)", ErrInvalidConfig, base.Scheme)
 	}
@@ -234,7 +270,9 @@ func (cfg Config) jwksURL() (string, error) {
 	return base.String() + "/" + strings.TrimPrefix(path, "/"), nil
 }
 
-// httpClient returns the client used to fetch keys, with the redirect guard set.
+// httpClient returns the client used to fetch keys. It keeps the caller's client
+// as configured, except that it always has a time limit and always refuses a
+// redirect from https to http.
 func httpClient(c *http.Client) *http.Client {
 	client := &http.Client{Timeout: defaultHTTPTimeout}
 
@@ -244,8 +282,26 @@ func httpClient(c *http.Client) *http.Client {
 		client = &clone
 	}
 
-	// Always ours, even on a caller's client, so the https guarantee holds.
-	client.CheckRedirect = refuseDowngrade
+	// A client with no time limit would let a server that never answers hold the
+	// refresh lock (and every request behind it) for as long as it likes.
+	if client.Timeout <= 0 {
+		client.Timeout = defaultHTTPTimeout
+	}
+
+	// Our guard goes first and cannot be switched off, so the https guarantee
+	// holds. The caller's own redirect rule, if any, runs after it.
+	theirs := client.CheckRedirect
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if err := refuseDowngrade(req, via); err != nil {
+			return err
+		}
+
+		if theirs != nil {
+			return theirs(req, via)
+		}
+
+		return nil
+	}
 
 	return client
 }
@@ -302,13 +358,19 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	// Checking Valid as well keeps this fail-closed even if the library ever
 	// returned an invalid token without an error.
 	if err != nil || parsed == nil || !parsed.Valid {
+		if err == nil {
+			err = errors.New("token is not valid")
+		}
+
 		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 
 	// "sub" is the user's id on the auth server: the whole point of the token.
+	// Spaces only names nobody, so refuse it; but a real id is returned as written,
+	// because trimming it would give a different id.
 	sub, err := parsed.Claims.GetSubject()
 	if err != nil || strings.TrimSpace(sub) == "" {
-		return Claims{}, ErrNoSubject
+		return Claims{}, fmt.Errorf("%w: %w", ErrInvalidToken, ErrNoSubject)
 	}
 
 	claims := Claims{Subject: sub}
@@ -320,24 +382,64 @@ func (v *Verifier) Verify(ctx context.Context, token string) (Claims, error) {
 	return claims, nil
 }
 
-// emailFrom reads the email and its verified flag. It accepts the standard OIDC
-// claims ("email", "email_verified") and Better Auth's JWT payload, which nests
-// them in a "user" object ("email", "emailVerified"). Top level wins.
+// emailFrom reads the email and its verified flag from the token's payload.
+//
+// At the top level it accepts the standard OIDC claims ("email",
+// "email_verified") and Better Auth's default payload, which is its user object
+// spread at the top level ("email", "emailVerified"). If the server nests the
+// user under "user" instead (a custom payload), that is read as a fallback. Top
+// level wins.
+//
+// Two rules keep the answer honest: an address that is blank after trimming is
+// no address, so it is never "verified"; and the verified flag is read from the
+// same place as the address it describes, never borrowed from the other one.
 func emailFrom(c jwt.MapClaims) (email string, verified bool) {
-	if email, _ = c["email"].(string); email != "" {
-		verified, _ = c["email_verified"].(bool)
-		return strings.TrimSpace(email), verified
+	if email = trimmedString(c["email"]); email != "" {
+		return email, verifiedFlag(c, "email_verified", "emailVerified")
 	}
 
+	// No usable top-level address: look in the nested "user" object.
 	user, ok := c["user"].(map[string]any)
 	if !ok {
 		return "", false
 	}
 
-	email, _ = user["email"].(string)
-	verified, _ = user["emailVerified"].(bool)
+	if email = trimmedString(user["email"]); email == "" {
+		return "", false
+	}
 
-	return strings.TrimSpace(email), verified && email != ""
+	return email, verifiedFlag(user, "emailVerified")
+}
+
+// verifiedFlag reads an email-verified flag that may be spelled several ways. It
+// fails closed: the answer is true only if at least one spelling is present and
+// every spelling that is present is the boolean true. A token that disagrees with
+// itself, or holds a flag that is not a boolean, is not verified.
+func verifiedFlag(claims map[string]any, names ...string) bool {
+	verified := false
+
+	for _, name := range names {
+		raw, present := claims[name]
+		if !present {
+			continue
+		}
+
+		flag, ok := raw.(bool)
+		if !ok || !flag {
+			return false
+		}
+
+		verified = true
+	}
+
+	return verified
+}
+
+// trimmedString returns v without surrounding spaces, or "" when v is not a string.
+func trimmedString(v any) string {
+	s, _ := v.(string)
+
+	return strings.TrimSpace(s)
 }
 
 // key finds the public key for kid, refetching the key set once if it is unknown.
@@ -381,6 +483,48 @@ func (v *Verifier) keyCount() int {
 	return len(v.keys)
 }
 
+// loadAtStart fetches the first key set, retrying with a growing pause until
+// startupTimeout (or the caller's ctx) runs out. Unlike refresh it is not rate
+// limited: nothing is cached yet, and New is the only caller.
+func (v *Verifier) loadAtStart(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, startupTimeout)
+	defer cancel()
+
+	pause := startupBackoff
+
+	for {
+		fetchCtx, cancelFetch := context.WithTimeout(ctx, defaultHTTPTimeout)
+		keys, err := v.fetch(fetchCtx)
+
+		cancelFetch()
+
+		if err == nil {
+			v.mu.Lock()
+			v.keys = keys
+			v.mu.Unlock()
+
+			// Counts as the first attempt for the rate limit in refresh.
+			v.refreshMu.Lock()
+			v.lastAttempt = time.Now()
+			v.refreshMu.Unlock()
+
+			slog.DebugContext(ctx, "authkit: verification keys loaded", "count", len(keys))
+
+			return nil
+		}
+
+		slog.WarnContext(ctx, "authkit: loading verification keys failed", "source", v.source(), "err", err)
+
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: no key set from %s: %w", ErrKeysNotLoaded, v.source(), err)
+		case <-time.After(pause):
+		}
+
+		pause = min(pause*2, maxStartupBackoff)
+	}
+}
+
 // refresh fetches the key set unless an attempt was made within the refresh
 // interval. Failures are logged and leave the cached keys in place.
 func (v *Verifier) refresh(ctx context.Context) {
@@ -397,8 +541,14 @@ func (v *Verifier) refresh(ctx context.Context) {
 	// Record the attempt before fetching, so a failure is rate-limited too.
 	v.lastAttempt = time.Now()
 
+	// The download serves every request waiting behind this one, so it must not
+	// die because this caller left. Keep the caller's values (logging) but not its
+	// cancellation, and give the download its own time limit instead.
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultHTTPTimeout)
+	defer cancel()
+
 	// On failure keep whatever keys we had: old keys beat no keys.
-	keys, err := v.fetch(ctx)
+	keys, err := v.fetch(fetchCtx)
 	if err != nil {
 		slog.WarnContext(ctx, "authkit: loading verification keys failed", "source", v.source(), "err", err)
 		return
@@ -418,7 +568,13 @@ func (v *Verifier) source() string {
 		return v.jwksFile
 	}
 
-	return v.jwksURL
+	// The address may carry "user:password@"; a log line must never show it.
+	u, err := url.Parse(v.jwksURL)
+	if err != nil {
+		return "(unreadable key URL)"
+	}
+
+	return u.Redacted()
 }
 
 // readFile loads and parses the key set from JWKSFile, with the same size cap
@@ -451,7 +607,7 @@ func (v *Verifier) fetch(ctx context.Context) (map[string]any, error) {
 		return v.readFile()
 	}
 
-	// The request carries ctx, so a cancelled caller stops the download.
+	// The request carries ctx; refresh gives it a time limit but no caller's cancellation.
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("build request: %w", err)
@@ -493,12 +649,21 @@ func parseKeySet(body []byte) (map[string]any, error) {
 	}
 
 	keys := make(map[string]any, len(set.Keys))
+	seen := make(map[string]bool, len(set.Keys))
 
 	for _, jwk := range set.Keys {
 		// Tokens find their key by id, so a key without one can never be used.
 		if jwk.Kid == "" {
 			continue
 		}
+
+		// Two keys with one id: we cannot know which one signs. Refuse the whole
+		// set (the caller keeps its old keys) instead of letting the last one win.
+		if seen[jwk.Kid] {
+			return nil, fmt.Errorf("key set has the key id %q twice", jwk.Kid)
+		}
+
+		seen[jwk.Kid] = true
 
 		// One bad key shouldn't throw away the good ones; skip it and log.
 		pub, err := parseJWK(jwk)
@@ -539,12 +704,16 @@ func parseJWK(jwk unjwks.JWK) (any, error) {
 
 // BearerToken extracts the token from an "Authorization: Bearer <token>" header.
 func BearerToken(header string) (string, bool) {
-	// The scheme is matched exactly ("Bearer "), so "Basic ..." or a bare token
-	// is refused rather than guessed at.
-	token, found := strings.CutPrefix(header, "Bearer ")
-	token = strings.TrimSpace(token)
+	// The scheme name is case-insensitive (RFC 9110 §11.1): "bearer x" is fine.
+	// Anything else ("Basic ...", a bare token) is refused rather than guessed at.
+	const scheme = "Bearer "
 
-	if !found || token == "" {
+	if len(header) < len(scheme) || !strings.EqualFold(header[:len(scheme)], scheme) {
+		return "", false
+	}
+
+	token := strings.TrimSpace(header[len(scheme):])
+	if token == "" {
 		return "", false
 	}
 

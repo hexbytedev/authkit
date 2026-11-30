@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A small Go library that verifies access tokens (JWTs) from a Better Auth server, or any issuer that publishes a JWKS. It answers "who is the caller"; mapping the subject to a user of the consuming service and deciding permissions stay out of this repo. See [README.md](README.md) for usage and the token-check and error-to-status tables.
+A small Go library that verifies access tokens (JWTs) from HexByte's own auth server, a customised Better Auth whose payload nests the user under `user` and sets its own `aud` (see the token shape in the README and `realshape_test.go`). It also works with any issuer that publishes a JWKS, but do not spend effort on supporting other issuers or token shapes. It answers "who is the caller"; mapping the subject to a user of the consuming service and deciding permissions stay out of this repo. See [README.md](README.md) for usage and the token-check and error-to-status tables.
 
 Module `github.com/hexbytedev/authkit`, Go 1.27 (toolchain 1.27.3).
 
@@ -32,11 +32,11 @@ Things that span several functions in `authkit.go`:
 
 - **Key cache.** `New` calls `refresh` once. `Verify` reads the key by `kid` through `key` -> `lookup` (read lock, no network). Only an unknown `kid` triggers `refresh`.
 - **`refresh` is rate-limited and serialized.** `refreshMu` makes concurrent callers wait for the one fetch in flight. `lastAttempt` is stamped before the fetch, so failures are rate-limited too (once per `refreshInterval`, 1 minute). A failed or empty fetch keeps the old keys; success swaps the whole map under `mu`.
-- **Startup does not fail on a bad fetch.** `New` returns an error only for bad config (`ErrInvalidConfig`). If keys never loaded, `Verify` returns `ErrKeysNotLoaded` (-> 503), which is distinct from `ErrInvalidToken` (-> 401). Keep that distinction when changing error paths.
-- **Two key sources, one cache.** `Config.BaseURL` downloads the JWKS; `Config.JWKSFile` reads it from disk (mutually exclusive). Both go through `fetch` -> `parseKeySet` and the same `key`/`refresh` path; file mode only swaps the reader (`readFile`) and uses a 5 s refresh interval. Unlike a download, a bad file at startup makes `New` fail with `ErrInvalidConfig`, so file mode never answers `ErrKeysNotLoaded`.
+- **Startup fails if no keys load.** In URL mode `New` retries the first fetch with a growing pause for `startupTimeout` (30 s, a variable so tests can shrink it with `fastStartup`), then returns an error wrapping `ErrKeysNotLoaded` (not `ErrInvalidConfig`: the server is unreachable, the config may be fine). So after a successful `New` the cache is never empty; `key` still guards an empty cache defensively, and `ginauth` still maps `ErrKeysNotLoaded` to 503 for custom verifiers. Keep it distinct from `ErrInvalidToken` (-> 401).
+- **Two key sources, one cache.** `Config.BaseURL` downloads the JWKS; `Config.JWKSFile` reads it from disk (mutually exclusive). Both go through `fetch` -> `parseKeySet` and the same `key`/`refresh` path; file mode only swaps the reader (`readFile`) and uses a 5 s refresh interval. A bad file at startup makes `New` fail with `ErrInvalidConfig`, with no retry: a file does not fix itself.
 - **Issuer and Audience are required** in `Config` on purpose, so a service cannot accidentally accept tokens from any issuer or for any app.
 - **Transport hardening** is in `jwksURL`, `httpClient` and `refuseDowngrade`: https only (unless `AllowInsecureHTTP`), no https -> http redirects, 1 MiB response cap. Only asymmetric algorithms are allowed (`allowedAlgs`); `none` and HMAC are refused.
-- **Email claims** (`emailFrom`) read the standard `email` / `email_verified`, falling back to Better Auth's nested `user.email` / `user.emailVerified`. `EmailVerified` is false whenever the email is empty.
+- **Email claims** (`emailFrom`) read top-level `email` with `email_verified` (OIDC) or `emailVerified` (Better Auth's default payload), falling back to a nested `user.email` / `user.emailVerified`. The flag is always read from the same place as the address. `verifiedFlag` fails closed: `EmailVerified` is false when the email is blank after trimming, when the flags disagree, or when a flag is not a boolean.
 
 ## Tests
 
