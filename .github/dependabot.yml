@@ -1,5 +1,5 @@
-# Keeps the commit-pinned actions in .github/workflows current, so a pin does not
-# turn into an old, unpatched version.
+# Keeps two things current: the commit-pinned actions in .github/workflows (so a pin
+# does not turn into an old, unpatched version) and the Go dependencies in go.mod.
 version: 2
 
 updates:
@@ -7,3 +7,14 @@ updates:
     directory: /
     schedule:
       interval: weekly
+
+  # Go dependencies (jwt, gin, unjwks). Minor and patch bumps arrive as one pull
+  # request a week. Gin pins a floor for its own dependencies and a newer one is not
+  # always compatible with it, so merge these only when CI is green.
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-minor-patch:
+        update-types: [minor, patch]
